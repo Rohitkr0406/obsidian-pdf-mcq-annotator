@@ -2,23 +2,39 @@
 // PDF MCQ Annotator — Main Obsidian Plugin Entry Point
 // ============================================================================
 
-import { Plugin, Notice } from "obsidian";
-import { DEFAULT_SETTINGS, DEFAULT_SHAPES, DEFAULT_TEXT_STYLE, deepClone } from "./constants";
-import { AnnotationStorage } from "./storage";
+import { FileView, Notice, Plugin, WorkspaceLeaf } from "obsidian";
+import {
+  DEFAULT_SETTINGS,
+  DEFAULT_SHAPES,
+  DEFAULT_TEXT_STYLE,
+  deepClone,
+} from "./constants";
 import { PdfAnnotationSession } from "./pdfSession";
 import { PdfMcqSettingTab } from "./settings";
+import { AnnotationStorage } from "./storage";
+import type { PluginSettings, TextStyle } from "./types";
 
-class PDFMcqAnnotatorPlugin extends Plugin {
-  async onload() {
+function isPartialSettings(value: unknown): value is Partial<PluginSettings> {
+  return typeof value === "object" && value !== null;
+}
+
+function isPartialTextStyle(value: unknown): value is Partial<TextStyle> {
+  return typeof value === "object" && value !== null;
+}
+
+export default class PDFMcqAnnotatorPlugin extends Plugin {
+  public pluginSettings: PluginSettings = deepClone(DEFAULT_SETTINGS);
+  public storage!: AnnotationStorage;
+  private sessions = new Map<WorkspaceLeaf, PdfAnnotationSession>();
+
+  async onload(): Promise<void> {
     await this.loadSettings();
 
     this.storage = new AnnotationStorage(this.app, () => this.pluginSettings);
-    this.sessions = new Map(); // leaf -> PdfAnnotationSession
+    this.sessions = new Map<WorkspaceLeaf, PdfAnnotationSession>();
 
-    // Settings tab
     this.addSettingTab(new PdfMcqSettingTab(this.app, this));
 
-    // Ribbon icon to toggle annotation mode on active PDF
     this.addRibbonIcon("check-square", "Toggle PDF MCQ annotation mode", () => {
       const session = this.getActiveSession();
       if (session) {
@@ -28,7 +44,6 @@ class PDFMcqAnnotatorPlugin extends Plugin {
       }
     });
 
-    // Command Palette commands
     this.addCommand({
       id: "toggle-pdf-annotation-mode",
       name: "Toggle PDF annotation mode",
@@ -44,7 +59,7 @@ class PDFMcqAnnotatorPlugin extends Plugin {
       name: "Export PDF MCQ mistake notes to Markdown",
       callback: () => {
         const session = this.getActiveSession();
-        if (session) session.exportMistakeNotes();
+        if (session) void session.exportMistakeNotes();
         else new Notice("Open a PDF file first to export mistake notes.");
       },
     });
@@ -67,7 +82,6 @@ class PDFMcqAnnotatorPlugin extends Plugin {
       },
     });
 
-    // Sync sessions whenever workspace layout or open files change
     this.registerEvent(
       this.app.workspace.on("layout-change", () => this.syncPdfLeaves())
     );
@@ -78,12 +92,10 @@ class PDFMcqAnnotatorPlugin extends Plugin {
       this.app.workspace.on("file-open", () => this.syncPdfLeaves())
     );
 
-    // Automatically migrate sidecar JSON when a PDF is renamed/moved in the vault
     this.registerEvent(
       this.app.vault.on("rename", async (file, oldPath) => {
-        if (file && file.path && file.path.toLowerCase().endsWith(".pdf")) {
+        if (file.path.toLowerCase().endsWith(".pdf")) {
           await this.storage.handlePdfRename(oldPath, file.path);
-          // Re-sync any open session pointing to oldPath
           for (const [leaf, session] of this.sessions.entries()) {
             if (session.pdfPath === oldPath) {
               session.destroy(true);
@@ -95,34 +107,37 @@ class PDFMcqAnnotatorPlugin extends Plugin {
       })
     );
 
-    // Mount on already-open PDF leaves once workspace layout is ready
     this.app.workspace.onLayoutReady(() => {
       this.syncPdfLeaves();
     });
   }
 
-  async onunload() {
+  onunload(): void {
     for (const [, session] of this.sessions.entries()) {
       session.destroy();
     }
     this.sessions.clear();
-    if (this.storage) {
-      await this.storage.flushAll();
-    }
+    void this.storage.flushAll();
   }
 
-  async loadSettings() {
-    const saved = (await this.loadData()) || {};
+  async loadSettings(): Promise<void> {
+    const raw: unknown = await this.loadData();
+    const saved: Partial<PluginSettings> = isPartialSettings(raw) ? raw : {};
     this.pluginSettings = Object.assign(deepClone(DEFAULT_SETTINGS), saved);
+
     if (!Array.isArray(this.pluginSettings.shapes) || this.pluginSettings.shapes.length === 0) {
       this.pluginSettings.shapes = deepClone(DEFAULT_SHAPES);
     }
+
+    const savedStyle: Partial<TextStyle> = isPartialTextStyle(saved.defaultTextStyle)
+      ? saved.defaultTextStyle
+      : {};
     this.pluginSettings.defaultTextStyle = Object.assign(
       deepClone(DEFAULT_TEXT_STYLE),
-      saved.defaultTextStyle || {}
+      savedStyle
     );
 
-    // One-time migration: update built-in tick/cross/circle shapes to hand-drawn calligraphic SVGs while keeping existing colors & keys untouched
+    // One-time migration: update built-in tick/cross/circle shapes to hand-drawn calligraphic SVGs
     if (!this.pluginSettings._calligraphicIconsV113) {
       let migrated = false;
       for (const sh of this.pluginSettings.shapes) {
@@ -144,31 +159,29 @@ class PDFMcqAnnotatorPlugin extends Plugin {
     }
   }
 
-  async saveSettings() {
+  async saveSettings(): Promise<void> {
     await this.saveData(this.pluginSettings);
   }
 
-  getActiveSession() {
+  getActiveSession(): PdfAnnotationSession | null {
     const activeLeaf = this.app.workspace.getMostRecentLeaf();
-    if (activeLeaf && this.sessions.has(activeLeaf)) {
-      return this.sessions.get(activeLeaf);
+    if (activeLeaf) {
+      const existing = this.sessions.get(activeLeaf);
+      if (existing) return existing;
     }
-    // Fallback: if only one PDF session is open, return it
     if (this.sessions.size === 1) {
       return Array.from(this.sessions.values())[0];
     }
     return null;
   }
 
-  syncPdfLeaves() {
-    const openPdfLeaves = new Set();
-    const pdfLeaves = this.app.workspace.getLeavesOfType
-      ? this.app.workspace.getLeavesOfType("pdf")
-      : [];
+  syncPdfLeaves(): void {
+    const openPdfLeaves = new Set<WorkspaceLeaf>();
+    const pdfLeaves = this.app.workspace.getLeavesOfType("pdf");
 
     for (const leaf of pdfLeaves) {
-      const file = leaf.view && leaf.view.file;
-      if (!file || !file.path) continue;
+      if (!(leaf.view instanceof FileView) || !leaf.view.file) continue;
+      const file = leaf.view.file;
       openPdfLeaves.add(leaf);
 
       const existing = this.sessions.get(leaf);
@@ -183,10 +196,9 @@ class PDFMcqAnnotatorPlugin extends Plugin {
 
       const session = new PdfAnnotationSession(this, leaf, file);
       this.sessions.set(leaf, session);
-      session.init();
+      void session.init();
     }
 
-    // Destroy sessions for closed PDF leaves
     for (const [leaf, session] of this.sessions.entries()) {
       if (!openPdfLeaves.has(leaf)) {
         session.destroy();
@@ -195,12 +207,10 @@ class PDFMcqAnnotatorPlugin extends Plugin {
     }
   }
 
-  refreshAllSessions() {
+  refreshAllSessions(): void {
     for (const [, session] of this.sessions.entries()) {
       session.buildToolbar();
       session.renderAllPages();
     }
   }
 }
-
-export default PDFMcqAnnotatorPlugin;

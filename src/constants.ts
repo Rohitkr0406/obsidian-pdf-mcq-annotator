@@ -2,7 +2,14 @@
 // Constants, Default Settings, Palettes, and Keybinding Utilities
 // ============================================================================
 
-const DEFAULT_SHAPES = [
+import type {
+  PluginSettings,
+  ShapeDef,
+  ShapeTemplate,
+  TextStyle,
+} from "./types";
+
+export const DEFAULT_SHAPES: ShapeDef[] = [
   {
     id: "tick",
     name: "Tick (Correct)",
@@ -47,7 +54,7 @@ const DEFAULT_SHAPES = [
   },
 ];
 
-const SHAPE_TEMPLATES = [
+export const SHAPE_TEMPLATES: ShapeTemplate[] = [
   {
     label: "★ Star",
     name: "Star (Important)",
@@ -108,25 +115,25 @@ const SHAPE_TEMPLATES = [
   },
 ];
 
-const DEFAULT_TEXT_STYLE = {
-  fontFamily: "hand", // hand | sans | mono | serif
+export const DEFAULT_TEXT_STYLE: TextStyle = {
+  fontFamily: "hand",
   fontSize: 16,
   color: "#ef4444",
   backgroundColor: "#fef3c7",
   bgTransparent: false,
   bgOpacity: 0.92,
   borderColor: "#f59e0b",
-  borderStyle: "solid", // none | solid | dashed | dotted
+  borderStyle: "solid",
   borderWidth: 1.5,
   borderRadius: 6,
-  textAlign: "left", // left | center | right
+  textAlign: "left",
   bold: false,
   italic: false,
   opacity: 1,
   padding: 8,
 };
 
-const EXCALIDRAW_TEXT_COLORS = [
+export const EXCALIDRAW_TEXT_COLORS: string[] = [
   "#1e1e1e",
   "#e5e7eb",
   "#ef4444",
@@ -137,7 +144,7 @@ const EXCALIDRAW_TEXT_COLORS = [
   "#06b6d4",
 ];
 
-const EXCALIDRAW_BG_COLORS = [
+export const EXCALIDRAW_BG_COLORS: string[] = [
   "transparent",
   "#fef3c7",
   "#fee2e2",
@@ -148,7 +155,7 @@ const EXCALIDRAW_BG_COLORS = [
   "#1f2937",
 ];
 
-const DEFAULT_SETTINGS = {
+export const DEFAULT_SETTINGS: PluginSettings = {
   storageFolder: ".pdf-mcq-annotations",
   annotationModeDefault: false,
   textboxKey: "t",
@@ -166,16 +173,16 @@ const DEFAULT_SETTINGS = {
   defaultTextStyle: DEFAULT_TEXT_STYLE,
 };
 
-function generateId(prefix = "id") {
+export function generateId(prefix = "id"): string {
   const rand = Math.random().toString(36).slice(2, 8);
   return `${prefix}_${Date.now().toString(36)}_${rand}`;
 }
 
-function deepClone(obj) {
-  return JSON.parse(JSON.stringify(obj));
+export function deepClone<T>(obj: T): T {
+  return JSON.parse(JSON.stringify(obj)) as T;
 }
 
-function normalizeKeyCombo(raw) {
+export function normalizeKeyCombo(raw: string): string {
   if (!raw || typeof raw !== "string") return "";
   const parts = raw
     .trim()
@@ -184,7 +191,7 @@ function normalizeKeyCombo(raw) {
     .map((p) => p.trim())
     .filter(Boolean);
   if (parts.length === 0) return "";
-  const mods = [];
+  const mods: string[] = [];
   let key = "";
   for (const p of parts) {
     if (p === "ctrl" || p === "control") mods.push("ctrl");
@@ -197,8 +204,8 @@ function normalizeKeyCombo(raw) {
   return [...uniqueMods, key].filter(Boolean).join("+");
 }
 
-function eventToKeyCombo(e) {
-  const mods = [];
+export function eventToKeyCombo(e: KeyboardEvent): string {
+  const mods: string[] = [];
   if (e.ctrlKey) mods.push("ctrl");
   if (e.altKey) mods.push("alt");
   if (e.shiftKey && e.key.length > 1) mods.push("shift");
@@ -209,10 +216,9 @@ function eventToKeyCombo(e) {
   return [...mods.sort(), k].join("+");
 }
 
-function matchesKeyEvent(e, configuredKey) {
+export function matchesKeyEvent(e: KeyboardEvent, configuredKey: string): boolean {
   const target = normalizeKeyCombo(configuredKey);
   if (!target) return false;
-  // If target has no modifiers, ignore when Ctrl/Alt/Meta are pressed
   const targetParts = target.split("+");
   const targetKey = targetParts[targetParts.length - 1];
   const needsCtrl = targetParts.includes("ctrl");
@@ -229,7 +235,7 @@ function matchesKeyEvent(e, configuredKey) {
   return (e.key || "").toLowerCase() === targetKey;
 }
 
-function hexToRgba(hex, alpha = 1) {
+export function hexToRgba(hex: string, alpha = 1): string {
   if (!hex || hex === "transparent") return "transparent";
   const clean = hex.replace("#", "").trim();
   if (clean.length === 3) {
@@ -247,27 +253,11 @@ function hexToRgba(hex, alpha = 1) {
   return hex;
 }
 
-function isEditableTarget(el) {
-  if (!el) return false;
+export function isEditableTarget(el: EventTarget | null): boolean {
+  if (!el || !(el instanceof HTMLElement)) return false;
   const tag = (el.tagName || "").toUpperCase();
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
   if (el.isContentEditable) return true;
-  if (el.closest && el.closest('[contenteditable="true"]')) return true;
+  if (el.closest('[contenteditable="true"]')) return true;
   return false;
 }
-
-export {
-  DEFAULT_SHAPES,
-  SHAPE_TEMPLATES,
-  DEFAULT_TEXT_STYLE,
-  EXCALIDRAW_TEXT_COLORS,
-  EXCALIDRAW_BG_COLORS,
-  DEFAULT_SETTINGS,
-  generateId,
-  deepClone,
-  normalizeKeyCombo,
-  eventToKeyCombo,
-  matchesKeyEvent,
-  hexToRgba,
-  isEditableTarget,
-};

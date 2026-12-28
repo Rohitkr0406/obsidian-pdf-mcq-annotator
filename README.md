@@ -74,26 +74,32 @@ Open **Settings → PDF MCQ Annotator**:
 
 ```bash
 npm install
-npm run dev     # Watch mode with inline sourcemaps
-npm run build   # Production bundle -> main.js
-npm run lint    # ESLint with eslint-plugin-obsidianmd
+npm run dev       # Watch mode with inline sourcemaps
+npm run typecheck # Strict TypeScript type checking
+npm run lint      # ESLint with eslint-plugin-obsidianmd
+npm run build     # Production bundle -> main.js
 ```
 
 ### Project Structure
 
 ```text
 ├── src/
-│   ├── constants.js      # Defaults, palettes, keybinding helpers
-│   ├── renderer.js       # Safe SVG/symbol rendering & smooth stroke math
-│   ├── storage.js        # JSON sidecar backend & Markdown exporter
-│   ├── textInspector.js  # Excalidraw-style floating textbox inspector
-│   ├── pdfSession.js     # Overlay mounting, toolbar, ink & stamp interactions
-│   ├── settings.js       # Plugin settings tab & shape/icon modals
-│   └── main.js           # Plugin lifecycle, commands & workspace sync
+│   ├── types.ts          # Shared TypeScript interfaces
+│   ├── constants.ts      # Defaults, palettes, keybinding helpers
+│   ├── renderer.ts       # Safe SVG/symbol rendering & smooth stroke math
+│   ├── storage.ts        # JSON sidecar backend & Markdown exporter
+│   ├── textInspector.ts  # Excalidraw-style floating textbox inspector
+│   ├── pdfSession.ts     # Overlay mounting, toolbar, ink & stamp interactions
+│   ├── settings.ts       # Plugin settings tab & shape/icon modals
+│   └── main.ts           # Plugin lifecycle, commands & workspace sync
+├── .github/workflows/
+│   └── release.yml       # Attested release build workflow
 ├── esbuild.config.mjs    # Reproducible CommonJS build config
+├── tsconfig.json         # Strict TypeScript compiler config
 ├── manifest.json         # Obsidian plugin manifest
 ├── versions.json         # Obsidian compatibility map
 ├── styles.css            # Plugin stylesheet
+├── CONTRIBUTING.md       # Contribution guidelines
 └── LICENSE               # MIT License
 ```
 

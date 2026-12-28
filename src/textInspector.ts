@@ -3,19 +3,30 @@
 // ============================================================================
 
 import {
-  EXCALIDRAW_TEXT_COLORS,
   EXCALIDRAW_BG_COLORS,
+  EXCALIDRAW_TEXT_COLORS,
 } from "./constants";
+import type {
+  BorderStyleId,
+  FontFamilyId,
+  TextAlignId,
+  TextInspectorCallbacks,
+  TextItem,
+  TextStyle,
+} from "./types";
 
-class TextInspectorPanel {
-  constructor(parentEl, callbacks) {
+export class TextInspectorPanel {
+  private readonly parentEl: HTMLElement;
+  private readonly callbacks: TextInspectorCallbacks;
+  public el: HTMLDivElement | null = null;
+  private currentTextObj: TextItem | null = null;
+
+  constructor(parentEl: HTMLElement, callbacks: TextInspectorCallbacks) {
     this.parentEl = parentEl;
-    this.callbacks = callbacks; // { onChange(patch), onDelete(), onSaveDefault(style), onClose() }
-    this.el = null;
-    this.currentTextObj = null;
+    this.callbacks = callbacks;
   }
 
-  show(textObj) {
+  show(textObj: TextItem): void {
     this.currentTextObj = textObj;
     if (!this.el) {
       this.el = activeDocument.createElement("div");
@@ -28,14 +39,14 @@ class TextInspectorPanel {
     this.render();
   }
 
-  hide() {
+  hide(): void {
     this.currentTextObj = null;
     if (this.el) {
       this.el.classList.add("pmcq-hidden");
     }
   }
 
-  destroy() {
+  destroy(): void {
     if (this.el && this.el.parentElement) {
       this.el.parentElement.removeChild(this.el);
     }
@@ -43,14 +54,14 @@ class TextInspectorPanel {
     this.currentTextObj = null;
   }
 
-  emitChange(patch) {
+  private emitChange(patch: Partial<TextStyle>): void {
     if (!this.currentTextObj) return;
     Object.assign(this.currentTextObj, patch);
     this.callbacks.onChange(patch);
     this.render();
   }
 
-  render() {
+  render(): void {
     if (!this.el || !this.currentTextObj) return;
     const doc = activeDocument;
     const t = this.currentTextObj;
@@ -67,7 +78,7 @@ class TextInspectorPanel {
     closeBtn.title = "Close inspector";
     closeBtn.onclick = () => {
       this.hide();
-      if (this.callbacks.onClose) this.callbacks.onClose();
+      this.callbacks.onClose?.();
     };
     header.appendChild(title);
     header.appendChild(closeBtn);
@@ -96,11 +107,11 @@ class TextInspectorPanel {
       )
     );
 
-    // 3. Font Family (Excalidraw: Hand-drawn, Sans, Mono, Serif)
+    // 3. Font Family
     const fontSec = this.createSection("Font family");
     const fontGroup = doc.createElement("div");
     fontGroup.className = "pmcq-seg-group";
-    const fonts = [
+    const fonts: Array<{ id: FontFamilyId; label: string }> = [
       { id: "hand", label: "Hand" },
       { id: "sans", label: "Sans" },
       { id: "mono", label: "Code" },
@@ -116,11 +127,11 @@ class TextInspectorPanel {
     fontSec.appendChild(fontGroup);
     this.el.appendChild(fontSec);
 
-    // 4. Font Size (S / M / L / XL + custom slider)
+    // 4. Font Size
     const sizeSec = this.createSection(`Font size (${t.fontSize}px)`);
     const sizeGroup = doc.createElement("div");
     sizeGroup.className = "pmcq-seg-group";
-    const sizes = [
+    const sizes: Array<{ label: string; val: number }> = [
       { label: "S", val: 13 },
       { label: "M", val: 16 },
       { label: "L", val: 20 },
@@ -139,7 +150,7 @@ class TextInspectorPanel {
     sizeSlider.min = "9";
     sizeSlider.max = "48";
     sizeSlider.value = String(t.fontSize || 16);
-    sizeSlider.oninput = (e) => this.emitChange({ fontSize: Number(e.target.value) });
+    sizeSlider.oninput = () => this.emitChange({ fontSize: Number(sizeSlider.value) });
     sizeSec.appendChild(sizeSlider);
     this.el.appendChild(sizeSec);
 
@@ -147,7 +158,7 @@ class TextInspectorPanel {
     const alignSec = this.createSection("Align & style");
     const alignGroup = doc.createElement("div");
     alignGroup.className = "pmcq-seg-group";
-    const aligns = [
+    const aligns: Array<{ id: TextAlignId; label: string }> = [
       { id: "left", label: "Left" },
       { id: "center", label: "Mid" },
       { id: "right", label: "Right" },
@@ -182,7 +193,7 @@ class TextInspectorPanel {
     const borderSec = this.createSection("Border");
     const borderGroup = doc.createElement("div");
     borderGroup.className = "pmcq-seg-group";
-    const styles = [
+    const styles: Array<{ id: BorderStyleId; label: string }> = [
       { id: "none", label: "None" },
       { id: "solid", label: "Solid" },
       { id: "dashed", label: "Dash" },
@@ -207,7 +218,7 @@ class TextInspectorPanel {
       bcInput.type = "color";
       bcInput.className = "pmcq-color-input";
       bcInput.value = t.borderColor || "#f59e0b";
-      bcInput.oninput = (e) => this.emitChange({ borderColor: e.target.value });
+      bcInput.oninput = () => this.emitChange({ borderColor: bcInput.value });
       borderColorRow.appendChild(bcLabel);
       borderColorRow.appendChild(bcInput);
       borderSec.appendChild(borderColorRow);
@@ -221,11 +232,11 @@ class TextInspectorPanel {
     opSlider.min = "20";
     opSlider.max = "100";
     opSlider.value = String(Math.round((t.opacity ?? 1) * 100));
-    opSlider.oninput = (e) => this.emitChange({ opacity: Number(e.target.value) / 100 });
+    opSlider.oninput = () => this.emitChange({ opacity: Number(opSlider.value) / 100 });
     opSec.appendChild(opSlider);
     this.el.appendChild(opSec);
 
-    // 8. Footer Actions: Save as Default + Delete
+    // 8. Footer Actions: Set default + Delete
     const actions = doc.createElement("div");
     actions.className = "pmcq-inspector-actions";
 
@@ -234,14 +245,14 @@ class TextInspectorPanel {
     saveDefBtn.textContent = "Set default";
     saveDefBtn.title = "Use this style for all future textboxes";
     saveDefBtn.onclick = () => {
-      if (this.callbacks.onSaveDefault) this.callbacks.onSaveDefault(t);
+      this.callbacks.onSaveDefault(t);
     };
 
     const delBtn = doc.createElement("button");
     delBtn.className = "pmcq-seg-btn pmcq-danger-btn";
     delBtn.textContent = "Delete";
     delBtn.onclick = () => {
-      if (this.callbacks.onDelete) this.callbacks.onDelete();
+      this.callbacks.onDelete();
     };
 
     actions.appendChild(saveDefBtn);
@@ -249,7 +260,7 @@ class TextInspectorPanel {
     this.el.appendChild(actions);
   }
 
-  createSection(labelText) {
+  private createSection(labelText: string): HTMLDivElement {
     const doc = activeDocument;
     const sec = doc.createElement("div");
     sec.className = "pmcq-inspector-section";
@@ -260,7 +271,12 @@ class TextInspectorPanel {
     return sec;
   }
 
-  buildColorSection(labelText, swatches, currentValue, onSelect) {
+  private buildColorSection(
+    labelText: string,
+    swatches: string[],
+    currentValue: string,
+    onSelect: (color: string) => void
+  ): HTMLDivElement {
     const doc = activeDocument;
     const sec = this.createSection(labelText);
     const row = doc.createElement("div");
@@ -282,12 +298,10 @@ class TextInspectorPanel {
     picker.className = "pmcq-color-input";
     picker.value = currentValue && currentValue.startsWith("#") ? currentValue : "#fef3c7";
     picker.title = "Custom color";
-    picker.oninput = (e) => onSelect(e.target.value);
+    picker.oninput = () => onSelect(picker.value);
     row.appendChild(picker);
 
     sec.appendChild(row);
     return sec;
   }
 }
-
-export { TextInspectorPanel };

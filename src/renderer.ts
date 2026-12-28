@@ -2,9 +2,17 @@
 // Shape, SVG, and Smooth Freehand Stroke Renderer
 // ============================================================================
 
-const SVG_NS = "http://www.w3.org/2000/svg";
+import type {
+  ShapeDef,
+  ShapeRenderOverrides,
+  ShapeSnapshot,
+  StrokeItem,
+  StrokePoint,
+} from "./types";
 
-const BLOCKED_SVG_TAGS = new Set([
+export const SVG_NS = "http://www.w3.org/2000/svg";
+
+const BLOCKED_SVG_TAGS = new Set<string>([
   "script",
   "foreignobject",
   "iframe",
@@ -19,7 +27,7 @@ const BLOCKED_SVG_TAGS = new Set([
  * Sanitizes custom SVG markup by removing scripts and foreignObject blocks.
  * Attribute-level sanitization (on* handlers, unsafe hrefs) runs during DOM cloning.
  */
-function sanitizeSvgMarkup(raw) {
+export function sanitizeSvgMarkup(raw: string): string {
   if (!raw || typeof raw !== "string") return "";
   return raw
     .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "")
@@ -31,17 +39,17 @@ function sanitizeSvgMarkup(raw) {
  * Recursively clones an XML/SVG DOM node into activeDocument while stripping
  * unsafe elements and attributes.
  */
-function cloneSafeSvgNode(node, doc) {
+function cloneSafeSvgNode(node: Node, doc: Document): Node | null {
   if (node.nodeType === 3) {
-    return doc.createTextNode(node.textContent || "");
+    return doc.createTextNode(node.textContent ?? "");
   }
-  if (node.nodeType !== 1) return null;
+  if (node.nodeType !== 1 || !(node instanceof Element)) return null;
 
   const tagName = (node.tagName || "").toLowerCase();
   if (BLOCKED_SVG_TAGS.has(tagName)) return null;
 
   const el = doc.createElementNS(SVG_NS, node.tagName);
-  for (const attr of Array.from(node.attributes || [])) {
+  for (const attr of Array.from(node.attributes)) {
     const name = attr.name.toLowerCase();
     const rawVal = attr.value || "";
     let val = "";
@@ -60,7 +68,7 @@ function cloneSafeSvgNode(node, doc) {
     }
     el.setAttribute(attr.name, attr.value);
   }
-  for (const child of Array.from(node.childNodes || [])) {
+  for (const child of Array.from(node.childNodes)) {
     const safeChild = cloneSafeSvgNode(child, doc);
     if (safeChild) el.appendChild(safeChild);
   }
@@ -70,7 +78,7 @@ function cloneSafeSvgNode(node, doc) {
 /**
  * Safely parses SVG markup using DOMParser without writing innerHTML.
  */
-function parseSafeSvgElement(raw, doc) {
+function parseSafeSvgElement(raw: string, doc: Document): SVGSVGElement | null {
   const safe = sanitizeSvgMarkup(raw);
   if (!safe) return null;
   const wrapped = safe.toLowerCase().startsWith("<svg")
@@ -81,28 +89,23 @@ function parseSafeSvgElement(raw, doc) {
   if (parsed.querySelector("parsererror")) return null;
   const root = parsed.documentElement;
   if (!root || root.tagName.toLowerCase() !== "svg") return null;
-  return cloneSafeSvgNode(root, doc);
+  const cloned = cloneSafeSvgNode(root, doc);
+  return cloned instanceof SVGSVGElement ? cloned : null;
 }
 
 /**
  * Renders a shape (svg-path, svg-code, or symbol) into a target container element.
  */
-function renderShapeInto(container, shape, overrides = {}) {
+export function renderShapeInto(
+  container: HTMLElement,
+  shape: Partial<ShapeDef> & Pick<ShapeSnapshot, "type">,
+  overrides: ShapeRenderOverrides = {}
+): void {
   const doc = activeDocument;
   container.replaceChildren();
-  const color = overrides.color || shape.color || "#22c55e";
-  const strokeWidth =
-    overrides.strokeWidth !== undefined
-      ? overrides.strokeWidth
-      : shape.strokeWidth !== undefined
-      ? shape.strokeWidth
-      : 3;
-  const opacity =
-    overrides.opacity !== undefined
-      ? overrides.opacity
-      : shape.opacity !== undefined
-      ? shape.opacity
-      : 1;
+  const color = overrides.color ?? shape.color ?? "#22c55e";
+  const strokeWidth = overrides.strokeWidth ?? shape.strokeWidth ?? 3;
+  const opacity = overrides.opacity ?? shape.opacity ?? 1;
 
   container.style.opacity = String(opacity);
   container.style.color = color;
@@ -146,7 +149,7 @@ function renderShapeInto(container, shape, overrides = {}) {
   // Default: svg-path
   const svg = doc.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", shape.viewBox || "0 0 24 24");
-  const isFilled = shape.fill && shape.fill !== "none";
+  const isFilled = Boolean(shape.fill && shape.fill !== "none");
   if (isFilled) {
     svg.setAttribute("fill", color);
     svg.setAttribute("stroke", "none");
@@ -168,7 +171,11 @@ function renderShapeInto(container, shape, overrides = {}) {
  * Converts normalized stroke points [[nx, ny], ...] to a smooth SVG quadratic Bezier path
  * scaled to the current page width and height.
  */
-function buildSmoothPath(points, width, height) {
+export function buildSmoothPath(
+  points: StrokePoint[],
+  width: number,
+  height: number
+): string {
   if (!points || points.length === 0) return "";
   if (points.length === 1) {
     const x = points[0][0] * width;
@@ -176,7 +183,7 @@ function buildSmoothPath(points, width, height) {
     return `M ${x.toFixed(1)} ${y.toFixed(1)} L ${(x + 0.1).toFixed(1)} ${(y + 0.1).toFixed(1)}`;
   }
 
-  const pts = points.map(([nx, ny]) => [nx * width, ny * height]);
+  const pts = points.map(([nx, ny]): [number, number] => [nx * width, ny * height]);
   let d = `M ${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
 
   for (let i = 1; i < pts.length - 1; i++) {
@@ -193,7 +200,14 @@ function buildSmoothPath(points, width, height) {
 /**
  * Distance from point (px, py) to line segment (x1, y1)-(x2, y2).
  */
-function pointToSegmentDist(px, py, x1, y1, x2, y2) {
+export function pointToSegmentDist(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): number {
   const dx = x2 - x1;
   const dy = y2 - y1;
   const lenSq = dx * dx + dy * dy;
@@ -206,7 +220,12 @@ function pointToSegmentDist(px, py, x1, y1, x2, y2) {
 /**
  * Checks whether a normalized cursor point (nx, ny) hits a stroke within threshold (normalized).
  */
-function hitTestStroke(stroke, nx, ny, threshold = 0.015) {
+export function hitTestStroke(
+  stroke: StrokeItem,
+  nx: number,
+  ny: number,
+  threshold = 0.015
+): boolean {
   const pts = stroke.points;
   if (!pts || pts.length === 0) return false;
   if (pts.length === 1) {
@@ -218,12 +237,3 @@ function hitTestStroke(stroke, nx, ny, threshold = 0.015) {
   }
   return false;
 }
-
-export {
-  SVG_NS,
-  sanitizeSvgMarkup,
-  renderShapeInto,
-  buildSmoothPath,
-  pointToSegmentDist,
-  hitTestStroke,
-};

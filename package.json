@@ -1,11 +1,12 @@
 {
   "name": "obsidian-pdf-mcq-annotator",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Fast keyboard-driven PDF MCQ annotation plugin for Obsidian with customizable stamps, Excalidraw-style textboxes, freehand ink, and JSON sidecar storage.",
   "main": "main.js",
   "scripts": {
     "build": "node esbuild.config.mjs production",
     "dev": "node esbuild.config.mjs",
+    "typecheck": "tsc --noEmit",
     "lint": "eslint ."
   },
   "keywords": [

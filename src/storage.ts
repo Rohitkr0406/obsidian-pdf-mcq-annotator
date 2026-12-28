@@ -2,9 +2,15 @@
 // JSON Sidecar Storage Backend (Handwriting-Natively-style)
 // ============================================================================
 
-import { normalizePath } from "obsidian";
+import { App, normalizePath } from "obsidian";
+import type { AnnotationDoc, PluginSettings, ShapeDef } from "./types";
 
-function fnv1aHash(str) {
+function isAnnotationDoc(value: unknown): value is AnnotationDoc {
+  if (typeof value !== "object" || value === null) return false;
+  return "pages" in value && typeof value.pages === "object" && value.pages !== null;
+}
+
+export function fnv1aHash(str: string): string {
   let hash = 0x811c9dc5;
   for (let i = 0; i < str.length; i++) {
     hash ^= str.charCodeAt(i);
@@ -13,7 +19,7 @@ function fnv1aHash(str) {
   return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
-function createEmptyAnnotationDoc(pdfPath) {
+export function createEmptyAnnotationDoc(pdfPath: string): AnnotationDoc {
   return {
     version: 1,
     pdfPath,
@@ -22,21 +28,24 @@ function createEmptyAnnotationDoc(pdfPath) {
   };
 }
 
-class AnnotationStorage {
-  constructor(app, getSettings) {
+export class AnnotationStorage {
+  private readonly app: App;
+  private readonly getSettings: () => PluginSettings;
+  private readonly cache = new Map<string, AnnotationDoc>();
+  private readonly saveTimers = new Map<string, number>();
+
+  constructor(app: App, getSettings: () => PluginSettings) {
     this.app = app;
     this.getSettings = getSettings;
-    this.cache = new Map();
-    this.saveTimers = new Map();
   }
 
-  getStorageFolder() {
+  getStorageFolder(): string {
     const raw = (this.getSettings().storageFolder || ".pdf-mcq-annotations").trim();
     const cleaned = raw.replace(/^\/+|\/+$/g, "") || ".pdf-mcq-annotations";
     return normalizePath(cleaned);
   }
 
-  getSidecarPath(pdfPath) {
+  getSidecarPath(pdfPath: string): string {
     const normalizedPdf = normalizePath(pdfPath);
     const folder = this.getStorageFolder();
     const baseName = normalizedPdf
@@ -47,12 +56,11 @@ class AnnotationStorage {
     return normalizePath(`${folder}/${baseName}__${hash}.json`);
   }
 
-  async ensureFolderExists() {
+  async ensureFolderExists(): Promise<void> {
     const folder = this.getStorageFolder();
     const adapter = this.app.vault.adapter;
     const exists = await adapter.exists(folder);
     if (!exists) {
-      // Create nested directories if needed
       const parts = folder.split("/").filter(Boolean);
       let current = "";
       for (const part of parts) {
@@ -64,17 +72,17 @@ class AnnotationStorage {
     }
   }
 
-  async load(pdfPath) {
-    if (this.cache.has(pdfPath)) {
-      return this.cache.get(pdfPath);
-    }
+  async load(pdfPath: string): Promise<AnnotationDoc> {
+    const cached = this.cache.get(pdfPath);
+    if (cached) return cached;
+
     const sidecarPath = this.getSidecarPath(pdfPath);
     const adapter = this.app.vault.adapter;
     try {
       if (await adapter.exists(sidecarPath)) {
         const raw = await adapter.read(sidecarPath);
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object" && parsed.pages) {
+        const parsed: unknown = JSON.parse(raw);
+        if (isAnnotationDoc(parsed)) {
           parsed.pdfPath = pdfPath;
           this.cache.set(pdfPath, parsed);
           return parsed;
@@ -88,25 +96,28 @@ class AnnotationStorage {
     return empty;
   }
 
-  scheduleSave(pdfPath, doc, onSaved) {
+  scheduleSave(pdfPath: string, doc: AnnotationDoc, onSaved?: () => void): void {
     this.cache.set(pdfPath, doc);
-    if (this.saveTimers.has(pdfPath)) {
-      window.clearTimeout(this.saveTimers.get(pdfPath));
+    const existingTimer = this.saveTimers.get(pdfPath);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
     }
-    const timer = window.setTimeout(async () => {
+    const timer = window.setTimeout(() => {
       this.saveTimers.delete(pdfPath);
-      await this.saveNow(pdfPath, doc);
-      if (typeof onSaved === "function") onSaved();
+      void this.saveNow(pdfPath, doc).then(() => {
+        if (typeof onSaved === "function") onSaved();
+      });
     }, 350);
     this.saveTimers.set(pdfPath, timer);
   }
 
-  async saveNow(pdfPath, doc) {
-    if (this.saveTimers.has(pdfPath)) {
-      window.clearTimeout(this.saveTimers.get(pdfPath));
+  async saveNow(pdfPath: string, doc?: AnnotationDoc | null): Promise<void> {
+    const existingTimer = this.saveTimers.get(pdfPath);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
       this.saveTimers.delete(pdfPath);
     }
-    const targetDoc = doc || this.cache.get(pdfPath);
+    const targetDoc = doc ?? this.cache.get(pdfPath);
     if (!targetDoc) return;
     targetDoc.pdfPath = pdfPath;
     targetDoc.updatedAt = new Date().toISOString();
@@ -117,7 +128,7 @@ class AnnotationStorage {
     await this.app.vault.adapter.write(sidecarPath, JSON.stringify(targetDoc, null, 2));
   }
 
-  async flushAll() {
+  async flushAll(): Promise<void> {
     const pendingPaths = Array.from(this.saveTimers.keys());
     for (const p of pendingPaths) {
       await this.saveNow(p, this.cache.get(p));
@@ -127,28 +138,30 @@ class AnnotationStorage {
   /**
    * Automatically migrates the sidecar JSON when a PDF is renamed or moved in Obsidian.
    */
-  async handlePdfRename(oldPath, newPath) {
+  async handlePdfRename(oldPath: string, newPath: string): Promise<void> {
     const adapter = this.app.vault.adapter;
     const oldSidecar = this.getSidecarPath(oldPath);
     const newSidecar = this.getSidecarPath(newPath);
 
-    if (this.cache.has(oldPath)) {
-      const doc = this.cache.get(oldPath);
+    const cached = this.cache.get(oldPath);
+    if (cached) {
       this.cache.delete(oldPath);
-      doc.pdfPath = newPath;
-      this.cache.set(newPath, doc);
+      cached.pdfPath = newPath;
+      this.cache.set(newPath, cached);
     }
 
     try {
       if (await adapter.exists(oldSidecar)) {
         const raw = await adapter.read(oldSidecar);
-        const parsed = JSON.parse(raw);
-        parsed.pdfPath = newPath;
-        parsed.updatedAt = new Date().toISOString();
-        await this.ensureFolderExists();
-        await adapter.write(newSidecar, JSON.stringify(parsed, null, 2));
-        if (oldSidecar !== newSidecar && (await adapter.exists(oldSidecar))) {
-          await adapter.remove(oldSidecar);
+        const parsed: unknown = JSON.parse(raw);
+        if (isAnnotationDoc(parsed)) {
+          parsed.pdfPath = newPath;
+          parsed.updatedAt = new Date().toISOString();
+          await this.ensureFolderExists();
+          await adapter.write(newSidecar, JSON.stringify(parsed, null, 2));
+          if (oldSidecar !== newSidecar && (await adapter.exists(oldSidecar))) {
+            await adapter.remove(oldSidecar);
+          }
         }
       }
     } catch (err) {
@@ -159,32 +172,36 @@ class AnnotationStorage {
   /**
    * Builds a Markdown summary of MCQ counts and all mistake text notes with PDF page deep links.
    */
-  buildMistakeNotesMarkdown(pdfPath, doc, shapes) {
+  buildMistakeNotesMarkdown(
+    pdfPath: string,
+    doc: AnnotationDoc,
+    shapes: ShapeDef[]
+  ): string {
     const fileName = pdfPath.split("/").pop() || pdfPath;
-    const shapeMap = new Map((shapes || []).map((s) => [s.id, s]));
+    const shapeMap = new Map<string, ShapeDef>((shapes || []).map((s) => [s.id, s]));
     const pageNums = Object.keys(doc.pages || {})
       .map(Number)
       .sort((a, b) => a - b);
 
-    const totals = new Map();
+    const totals = new Map<string, number>();
     let totalTexts = 0;
 
     for (const p of pageNums) {
       const page = doc.pages[String(p)];
       if (!page) continue;
       for (const st of page.stamps || []) {
-        totals.set(st.shapeId, (totals.get(st.shapeId) || 0) + 1);
+        totals.set(st.shapeId, (totals.get(st.shapeId) ?? 0) + 1);
       }
       totalTexts += (page.texts || []).filter((t) => (t.text || "").trim().length > 0).length;
     }
 
-    const lines = [];
+    const lines: string[] = [];
     lines.push(`# MCQ Review Notes — ${fileName}`);
     lines.push("");
     lines.push(`- **Source PDF:** [[${pdfPath}]]`);
     lines.push(`- **Updated:** ${new Date().toLocaleString()}`);
 
-    const summaryParts = [];
+    const summaryParts: string[] = [];
     for (const [shapeId, count] of totals.entries()) {
       const shape = shapeMap.get(shapeId);
       summaryParts.push(`${shape ? shape.name : shapeId}: **${count}**`);
@@ -217,9 +234,3 @@ class AnnotationStorage {
     return lines.join("\n");
   }
 }
-
-export {
-  fnv1aHash,
-  createEmptyAnnotationDoc,
-  AnnotationStorage,
-};

@@ -2,33 +2,91 @@
 // Plugin Settings Tab, Edit Icon Modal (for any existing shape), & Add Shape Modal
 // ============================================================================
 
-import { PluginSettingTab, Setting, Modal, Notice } from "obsidian";
+import { App, Modal, Notice, PluginSettingTab, Setting } from "obsidian";
 import {
   DEFAULT_SHAPES,
   SHAPE_TEMPLATES,
-  generateId,
   deepClone,
+  generateId,
   normalizeKeyCombo,
 } from "./constants";
 import { renderShapeInto } from "./renderer";
+import type PDFMcqAnnotatorPlugin from "./main";
+import type {
+  HotkeyField,
+  IconReplacementPreset,
+  ShapeDef,
+  ShapeIconPatch,
+  ShapeType,
+} from "./types";
 
-const ICON_REPLACEMENT_PRESETS = [
-  { label: "✓ Modern Ring Tick", type: "svg-path", path: "M21.5 11.1 A9.5 9.5 0 1 1 16.5 3.6 M9 11.5 L12 14.5 L21.5 5", viewBox: "0 0 24 24", strokeWidth: 1.8 },
-  { label: "✓ Minimal Thin Tick", type: "svg-path", path: "M5 13 Q8.5 16.5 10 18.5 Q14 11.5 19.5 6", viewBox: "0 0 24 24", strokeWidth: 1.8 },
-  { label: "✓✓ Double Tick", type: "svg-path", path: "M2.5 13 L7 17.5 L15.5 6.5 M9.5 14 L13 17.5 L21.5 6.5", viewBox: "0 0 24 24", strokeWidth: 1.75 },
-  { label: "⊗ Modern Ring Cross", type: "svg-path", path: "M12 2.5 A9.5 9.5 0 1 0 12 21.5 A9.5 9.5 0 1 0 12 2.5 Z M9.2 9.2 L14.8 14.8 M14.8 9.2 L9.2 14.8", viewBox: "0 0 24 24", strokeWidth: 1.75 },
-  { label: "✕ Minimal Thin Cross", type: "svg-path", path: "M6.5 6.5 L17.5 17.5 M17.5 6.5 L6.5 17.5", viewBox: "0 0 24 24", strokeWidth: 1.75 },
-  { label: "◎ Modern Target Ring", type: "svg-path", path: "M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 Z M12 8.5 A3.5 3.5 0 1 0 12 15.5 A3.5 3.5 0 1 0 12 8.5 Z", viewBox: "0 0 24 24", strokeWidth: 1.65 },
-  { label: "○ Minimal Thin Ring", type: "svg-path", path: "M12 3.5 A8.5 8.5 0 1 0 12 20.5 A8.5 8.5 0 1 0 12 3.5 Z", viewBox: "0 0 24 24", strokeWidth: 1.6 },
+const ICON_REPLACEMENT_PRESETS: IconReplacementPreset[] = [
+  {
+    label: "✓ Modern Ring Tick",
+    type: "svg-path",
+    path: "M21.5 11.1 A9.5 9.5 0 1 1 16.5 3.6 M9 11.5 L12 14.5 L21.5 5",
+    viewBox: "0 0 24 24",
+    strokeWidth: 1.8,
+  },
+  {
+    label: "✓ Minimal Thin Tick",
+    type: "svg-path",
+    path: "M5 13 Q8.5 16.5 10 18.5 Q14 11.5 19.5 6",
+    viewBox: "0 0 24 24",
+    strokeWidth: 1.8,
+  },
+  {
+    label: "✓✓ Double Tick",
+    type: "svg-path",
+    path: "M2.5 13 L7 17.5 L15.5 6.5 M9.5 14 L13 17.5 L21.5 6.5",
+    viewBox: "0 0 24 24",
+    strokeWidth: 1.75,
+  },
+  {
+    label: "⊗ Modern Ring Cross",
+    type: "svg-path",
+    path: "M12 2.5 A9.5 9.5 0 1 0 12 21.5 A9.5 9.5 0 1 0 12 2.5 Z M9.2 9.2 L14.8 14.8 M14.8 9.2 L9.2 14.8",
+    viewBox: "0 0 24 24",
+    strokeWidth: 1.75,
+  },
+  {
+    label: "✕ Minimal Thin Cross",
+    type: "svg-path",
+    path: "M6.5 6.5 L17.5 17.5 M17.5 6.5 L6.5 17.5",
+    viewBox: "0 0 24 24",
+    strokeWidth: 1.75,
+  },
+  {
+    label: "◎ Modern Target Ring",
+    type: "svg-path",
+    path: "M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 Z M12 8.5 A3.5 3.5 0 1 0 12 15.5 A3.5 3.5 0 1 0 12 8.5 Z",
+    viewBox: "0 0 24 24",
+    strokeWidth: 1.65,
+  },
+  {
+    label: "○ Minimal Thin Ring",
+    type: "svg-path",
+    path: "M12 3.5 A8.5 8.5 0 1 0 12 20.5 A8.5 8.5 0 1 0 12 3.5 Z",
+    viewBox: "0 0 24 24",
+    strokeWidth: 1.6,
+  },
   { label: "★ Star", type: "symbol", symbol: "★" },
   { label: "? Doubt", type: "symbol", symbol: "?" },
 ];
 
+function isShapeType(val: string): val is ShapeType {
+  return val === "svg-path" || val === "svg-code" || val === "symbol";
+}
+
 /**
  * Modal to replace / edit the icon of ANY existing shape (including built-in Tick, Cross, Circle).
  */
-class EditShapeIconModal extends Modal {
-  constructor(app, shape, onSave) {
+export class EditShapeIconModal extends Modal {
+  private readonly originalShape: ShapeDef;
+  private readonly onSave: (patch: ShapeIconPatch) => void;
+  private readonly draft: ShapeDef;
+
+  constructor(app: App, shape: ShapeDef, onSave: (patch: ShapeIconPatch) => void) {
     super(app);
     this.originalShape = shape;
     this.onSave = onSave;
@@ -42,21 +100,19 @@ class EditShapeIconModal extends Modal {
     }
   }
 
-  onOpen() {
+  onOpen(): void {
     this.renderForm();
   }
 
-  renderForm() {
+  private renderForm(): void {
     const { contentEl } = this;
     contentEl.empty();
-    contentEl.createEl("h2", { text: `Replace Icon — ${this.originalShape.name}` });
+    contentEl.createEl("h2", { text: `Replace icon — ${this.originalShape.name}` });
 
-    // Preset chips for 1-click icon replacement
-    const presetLabel = contentEl.createEl("div", {
+    contentEl.createDiv({
       text: "Quick icon presets (click to apply):",
       cls: "pmcq-inspector-label pmcq-modal-label",
     });
-    void presetLabel;
     const chipRow = contentEl.createDiv({ cls: "pmcq-template-chips" });
     for (const p of ICON_REPLACEMENT_PRESETS) {
       const chip = chipRow.createEl("button", {
@@ -69,19 +125,18 @@ class EditShapeIconModal extends Modal {
         if (p.viewBox) this.draft.viewBox = p.viewBox;
         if (p.symbol) this.draft.symbol = p.symbol;
         if (p.strokeWidth !== undefined) this.draft.strokeWidth = p.strokeWidth;
-        this.draft.fill = p.fill || "none";
+        this.draft.fill = p.fill ?? "none";
         this.renderForm();
       };
     }
 
-    // Live Preview
     const previewRow = contentEl.createDiv({ cls: "pmcq-shape-card-top pmcq-preview-row" });
     const previewBox = previewRow.createDiv({ cls: "pmcq-shape-preview" });
-    const updatePreview = () => {
+    const updatePreview = (): void => {
       renderShapeInto(previewBox, this.draft, { pixelSize: Math.min(34, this.draft.size || 28) });
     };
     updatePreview();
-    previewRow.createEl("span", {
+    previewRow.createSpan({
       text: "Live preview (applies immediately to toolbar & stamps)",
       cls: "pmcq-inspector-label",
     });
@@ -96,8 +151,10 @@ class EditShapeIconModal extends Modal {
           .addOption("symbol", "Unicode / emoji symbol (✔, ✘, ★, ?)")
           .setValue(this.draft.type || "svg-path")
           .onChange((val) => {
-            this.draft.type = val;
-            this.renderForm();
+            if (isShapeType(val)) {
+              this.draft.type = val;
+              this.renderForm();
+            }
           })
       );
 
@@ -106,7 +163,7 @@ class EditShapeIconModal extends Modal {
         .setName("Symbol / emoji")
         .setDesc("Type or paste any Unicode character or emoji.")
         .addText((text) =>
-          text.setValue(this.draft.symbol || "✔").onChange((val) => {
+          text.setValue(this.draft.symbol ?? "✔").onChange((val) => {
             this.draft.symbol = val || "✔";
             updatePreview();
           })
@@ -116,7 +173,7 @@ class EditShapeIconModal extends Modal {
         .setName("SVG path (d=...)")
         .setDesc("Paste any SVG path d attribute string.")
         .addTextArea((ta) => {
-          ta.setValue(this.draft.path || "").onChange((val) => {
+          ta.setValue(this.draft.path ?? "").onChange((val) => {
             this.draft.path = val.trim();
             updatePreview();
           });
@@ -125,7 +182,7 @@ class EditShapeIconModal extends Modal {
         });
 
       new Setting(contentEl).setName("SVG viewBox").addText((text) =>
-        text.setValue(this.draft.viewBox || "0 0 24 24").onChange((val) => {
+        text.setValue(this.draft.viewBox ?? "0 0 24 24").onChange((val) => {
           this.draft.viewBox = val.trim() || "0 0 24 24";
           updatePreview();
         })
@@ -135,7 +192,7 @@ class EditShapeIconModal extends Modal {
         .setName("Raw SVG code")
         .setDesc("Paste any <svg>...</svg> markup. Use currentColor to inherit your chosen color.")
         .addTextArea((ta) => {
-          ta.setValue(this.draft.svgCode || "").onChange((val) => {
+          ta.setValue(this.draft.svgCode ?? "").onChange((val) => {
             this.draft.svgCode = val.trim();
             updatePreview();
           });
@@ -157,7 +214,7 @@ class EditShapeIconModal extends Modal {
               symbol: this.draft.symbol,
               viewBox: this.draft.viewBox,
               strokeWidth: this.draft.strokeWidth,
-              fill: this.draft.fill || "none",
+              fill: this.draft.fill ?? "none",
             });
             this.close();
           })
@@ -166,8 +223,12 @@ class EditShapeIconModal extends Modal {
   }
 }
 
-class AddCustomShapeModal extends Modal {
-  constructor(app, plugin, onAdd) {
+export class AddCustomShapeModal extends Modal {
+  private readonly plugin: PDFMcqAnnotatorPlugin;
+  private readonly onAdd: (shape: ShapeDef) => void;
+  private readonly draft: ShapeDef;
+
+  constructor(app: App, plugin: PDFMcqAnnotatorPlugin, onAdd: (shape: ShapeDef) => void) {
     super(app);
     this.plugin = plugin;
     this.onAdd = onAdd;
@@ -190,20 +251,19 @@ class AddCustomShapeModal extends Modal {
     };
   }
 
-  onOpen() {
+  onOpen(): void {
     this.renderForm();
   }
 
-  renderForm() {
+  private renderForm(): void {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.createEl("h2", { text: "Add custom shape / stamp" });
 
-    const tplLabel = contentEl.createEl("div", {
+    contentEl.createDiv({
       text: "Quick starter templates (click to pre-fill):",
       cls: "pmcq-inspector-label pmcq-modal-label",
     });
-    void tplLabel;
     const chipRow = contentEl.createDiv({ cls: "pmcq-template-chips" });
     for (const tpl of SHAPE_TEMPLATES) {
       const chip = chipRow.createEl("button", {
@@ -214,12 +274,12 @@ class AddCustomShapeModal extends Modal {
         Object.assign(this.draft, {
           name: tpl.name,
           type: tpl.type,
-          symbol: tpl.symbol || this.draft.symbol,
-          path: tpl.path || this.draft.path,
-          viewBox: tpl.viewBox || "0 0 24 24",
+          symbol: tpl.symbol ?? this.draft.symbol,
+          path: tpl.path ?? this.draft.path,
+          viewBox: tpl.viewBox ?? "0 0 24 24",
           color: tpl.color,
           size: tpl.size,
-          strokeWidth: tpl.strokeWidth || 2.8,
+          strokeWidth: tpl.strokeWidth ?? 2.8,
           key: tpl.key,
         });
         this.renderForm();
@@ -228,11 +288,11 @@ class AddCustomShapeModal extends Modal {
 
     const previewRow = contentEl.createDiv({ cls: "pmcq-shape-card-top pmcq-preview-row" });
     const previewBox = previewRow.createDiv({ cls: "pmcq-shape-preview" });
-    const updatePreview = () => {
+    const updatePreview = (): void => {
       renderShapeInto(previewBox, this.draft, { pixelSize: Math.min(34, this.draft.size) });
     };
     updatePreview();
-    previewRow.createEl("span", {
+    previewRow.createSpan({
       text: "Live preview (updates as you edit below)",
       cls: "pmcq-inspector-label",
     });
@@ -253,8 +313,10 @@ class AddCustomShapeModal extends Modal {
           .addOption("svg-code", "Raw SVG code (<svg>...</svg>)")
           .setValue(this.draft.type)
           .onChange((val) => {
-            this.draft.type = val;
-            this.renderForm();
+            if (isShapeType(val)) {
+              this.draft.type = val;
+              this.renderForm();
+            }
           })
       );
 
@@ -263,7 +325,7 @@ class AddCustomShapeModal extends Modal {
         .setName("Symbol / emoji")
         .setDesc("Any single character, Unicode symbol, or emoji.")
         .addText((text) =>
-          text.setValue(this.draft.symbol).onChange((val) => {
+          text.setValue(this.draft.symbol ?? "★").onChange((val) => {
             this.draft.symbol = val || "★";
             updatePreview();
           })
@@ -273,7 +335,7 @@ class AddCustomShapeModal extends Modal {
         .setName("SVG path (d=...)")
         .setDesc("Vector path inside a 24×24 viewBox (or customize viewBox below).")
         .addTextArea((ta) => {
-          ta.setValue(this.draft.path).onChange((val) => {
+          ta.setValue(this.draft.path ?? "").onChange((val) => {
             this.draft.path = val.trim();
             updatePreview();
           });
@@ -282,7 +344,7 @@ class AddCustomShapeModal extends Modal {
         });
 
       new Setting(contentEl).setName("SVG viewBox").addText((text) =>
-        text.setValue(this.draft.viewBox).onChange((val) => {
+        text.setValue(this.draft.viewBox ?? "0 0 24 24").onChange((val) => {
           this.draft.viewBox = val.trim() || "0 0 24 24";
           updatePreview();
         })
@@ -292,7 +354,7 @@ class AddCustomShapeModal extends Modal {
         .setName("SVG code")
         .setDesc("Paste an <svg>...</svg> snippet. Use currentColor to inherit the chosen color.")
         .addTextArea((ta) => {
-          ta.setValue(this.draft.svgCode).onChange((val) => {
+          ta.setValue(this.draft.svgCode ?? "").onChange((val) => {
             this.draft.svgCode = val.trim();
             updatePreview();
           });
@@ -303,7 +365,7 @@ class AddCustomShapeModal extends Modal {
 
     new Setting(contentEl)
       .setName("Keybinding")
-      .setDesc("Single key (e.g., s, 4, a) or combo (e.g., Shift+S) active in Annotation Mode.")
+      .setDesc("Single key (e.g., s, 4, a) or combo (e.g., Shift+S) active in annotation mode.")
       .addText((text) =>
         text.setValue(this.draft.key).onChange((val) => {
           this.draft.key = normalizeKeyCombo(val);
@@ -323,7 +385,6 @@ class AddCustomShapeModal extends Modal {
         sl
           .setLimits(14, 72, 2)
           .setValue(this.draft.size)
-          .setDynamicTooltip()
           .onChange((val) => {
             this.draft.size = val;
             updatePreview();
@@ -336,8 +397,7 @@ class AddCustomShapeModal extends Modal {
         .addSlider((sl) =>
           sl
             .setLimits(1, 8, 0.2)
-            .setValue(this.draft.strokeWidth)
-            .setDynamicTooltip()
+            .setValue(this.draft.strokeWidth ?? 2.8)
             .onChange((val) => {
               this.draft.strokeWidth = val;
               updatePreview();
@@ -359,19 +419,19 @@ class AddCustomShapeModal extends Modal {
             this.close();
           })
       )
-      .addButton((btn) =>
-        btn.setButtonText("Cancel").onClick(() => this.close())
-      );
+      .addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
   }
 }
 
-class PdfMcqSettingTab extends PluginSettingTab {
-  constructor(app, plugin) {
+export class PdfMcqSettingTab extends PluginSettingTab {
+  private readonly plugin: PDFMcqAnnotatorPlugin;
+
+  constructor(app: App, plugin: PDFMcqAnnotatorPlugin) {
     super(app, plugin);
     this.plugin = plugin;
   }
 
-  display() {
+  display(): void {
     const { containerEl } = this;
     containerEl.empty();
 
@@ -419,12 +479,24 @@ class PdfMcqSettingTab extends PluginSettingTab {
       .setName("Textbox & tool hotkeys (active in annotation mode)")
       .setHeading();
 
-    const keyBindings = [
-      { field: "textboxKey", name: "Insert textbox at cursor", desc: "Hover over a PDF and press this key to drop an Excalidraw-style note." },
+    const keyBindings: Array<{ field: HotkeyField; name: string; desc: string }> = [
+      {
+        field: "textboxKey",
+        name: "Insert textbox at cursor",
+        desc: "Hover over a PDF and press this key to drop an Excalidraw-style note.",
+      },
       { field: "selectKey", name: "Select / move tool", desc: "Switch to pointer/select tool." },
       { field: "penKey", name: "Freehand pen tool", desc: "Switch to handwriting pen." },
-      { field: "highlighterKey", name: "Highlighter tool", desc: "Switch to translucent highlighter." },
-      { field: "eraserKey", name: "Eraser tool", desc: "Switch to stroke/stamp/note eraser." },
+      {
+        field: "highlighterKey",
+        name: "Highlighter tool",
+        desc: "Switch to translucent highlighter.",
+      },
+      {
+        field: "eraserKey",
+        name: "Eraser tool",
+        desc: "Switch to stroke/stamp/note eraser.",
+      },
     ];
 
     for (const kb of keyBindings) {
@@ -453,12 +525,14 @@ class PdfMcqSettingTab extends PluginSettingTab {
           .setButtonText("+ Add custom shape")
           .setCta()
           .onClick(() => {
-            new AddCustomShapeModal(this.app, this.plugin, async (newShape) => {
-              this.plugin.pluginSettings.shapes.push(newShape);
-              await this.plugin.saveSettings();
-              this.plugin.refreshAllSessions();
-              this.display();
-              new Notice(`Added shape "${newShape.name}" (key: ${newShape.key || "none"})`);
+            new AddCustomShapeModal(this.app, this.plugin, (newShape) => {
+              void (async () => {
+                this.plugin.pluginSettings.shapes.push(newShape);
+                await this.plugin.saveSettings();
+                this.plugin.refreshAllSessions();
+                this.display();
+                new Notice(`Added shape "${newShape.name}" (key: ${newShape.key || "none"})`);
+              })();
             }).open();
           })
       )
@@ -473,10 +547,10 @@ class PdfMcqSettingTab extends PluginSettingTab {
         })
       );
 
-    const keyCounts = new Map();
+    const keyCounts = new Map<string, number>();
     for (const sh of this.plugin.pluginSettings.shapes) {
       const k = normalizeKeyCombo(sh.key);
-      if (k) keyCounts.set(k, (keyCounts.get(k) || 0) + 1);
+      if (k) keyCounts.set(k, (keyCounts.get(k) ?? 0) + 1);
     }
 
     for (let idx = 0; idx < this.plugin.pluginSettings.shapes.length; idx++) {
@@ -485,36 +559,38 @@ class PdfMcqSettingTab extends PluginSettingTab {
 
       const top = card.createDiv({ cls: "pmcq-shape-card-top" });
       const preview = top.createDiv({ cls: "pmcq-shape-preview" });
-      const rerenderPreview = () =>
+      const rerenderPreview = (): void => {
         renderShapeInto(preview, shape, { pixelSize: Math.min(34, shape.size || 28) });
+      };
       rerenderPreview();
 
       const meta = top.createDiv({ cls: "pmcq-shape-meta" });
       const titleRow = meta.createDiv({ cls: "pmcq-shape-title" });
-      titleRow.createEl("span", { text: shape.name });
-      titleRow.createEl("span", {
+      titleRow.createSpan({ text: shape.name });
+      titleRow.createSpan({
         text: shape.key ? `[${shape.key.toUpperCase()}]` : "[no key]",
         cls: "pmcq-key-badge",
       });
       const normKey = normalizeKeyCombo(shape.key);
-      if (normKey && keyCounts.get(normKey) > 1) {
-        titleRow.createEl("span", { text: "Duplicate key!", cls: "pmcq-dup-key-warn" });
+      if (normKey && (keyCounts.get(normKey) ?? 0) > 1) {
+        titleRow.createSpan({ text: "Duplicate key!", cls: "pmcq-dup-key-warn" });
       }
 
       const actions = top.createDiv({ cls: "pmcq-shape-actions" });
 
-      // Edit / Replace Icon button for EVERY shape (including built-in Tick/Cross/Circle!)
       const editIconBtn = actions.createEl("button", {
         text: "Edit icon",
         cls: "pmcq-seg-btn pmcq-card-action-btn",
       });
       editIconBtn.onclick = () => {
-        new EditShapeIconModal(this.app, shape, async (patch) => {
-          Object.assign(shape, patch);
-          await this.plugin.saveSettings();
-          this.plugin.refreshAllSessions();
-          this.display();
-          new Notice(`Updated icon for "${shape.name}"`);
+        new EditShapeIconModal(this.app, shape, (patch) => {
+          void (async () => {
+            Object.assign(shape, patch);
+            await this.plugin.saveSettings();
+            this.plugin.refreshAllSessions();
+            this.display();
+            new Notice(`Updated icon for "${shape.name}"`);
+          })();
         }).open();
       };
 
@@ -523,11 +599,13 @@ class PdfMcqSettingTab extends PluginSettingTab {
           text: "Delete",
           cls: "pmcq-seg-btn pmcq-danger-btn pmcq-card-action-btn",
         });
-        delBtn.onclick = async () => {
-          this.plugin.pluginSettings.shapes.splice(idx, 1);
-          await this.plugin.saveSettings();
-          this.plugin.refreshAllSessions();
-          this.display();
+        delBtn.onclick = () => {
+          void (async () => {
+            this.plugin.pluginSettings.shapes.splice(idx, 1);
+            await this.plugin.saveSettings();
+            this.plugin.refreshAllSessions();
+            this.display();
+          })();
         };
       }
 
@@ -561,7 +639,7 @@ class PdfMcqSettingTab extends PluginSettingTab {
       });
 
       if (shape.type === "symbol") {
-        this.addInlineField(grid, "Symbol / Emoji", "text", shape.symbol || "★", async (v) => {
+        this.addInlineField(grid, "Symbol / emoji", "text", shape.symbol ?? "★", async (v) => {
           shape.symbol = v || "★";
           rerenderPreview();
           await this.plugin.saveSettings();
@@ -570,9 +648,9 @@ class PdfMcqSettingTab extends PluginSettingTab {
       } else {
         this.addInlineField(
           grid,
-          "Stroke Width",
+          "Stroke width",
           "number",
-          String(shape.strokeWidth || 3),
+          String(shape.strokeWidth ?? 3),
           async (v) => {
             shape.strokeWidth = Math.max(0.5, Math.min(10, Number(v) || 3));
             rerenderPreview();
@@ -586,7 +664,7 @@ class PdfMcqSettingTab extends PluginSettingTab {
         grid,
         "Opacity (0.1–1)",
         "number",
-        String(shape.opacity !== undefined ? shape.opacity : 1),
+        String(shape.opacity ?? 1),
         async (v) => {
           shape.opacity = Math.max(0.1, Math.min(1, Number(v) || 1));
           rerenderPreview();
@@ -597,17 +675,25 @@ class PdfMcqSettingTab extends PluginSettingTab {
     }
   }
 
-  addInlineField(parent, label, type, value, onChange) {
+  private addInlineField(
+    parent: HTMLDivElement,
+    label: string,
+    type: string,
+    value: string,
+    onChange: (val: string) => Promise<void>
+  ): void {
     const wrap = parent.createDiv({ cls: "pmcq-field" });
     wrap.createEl("label", { text: label });
     const input = wrap.createEl("input", { type });
     input.value = value;
     if (type === "number") input.step = label.includes("Opacity") ? "0.1" : "1";
-    input.addEventListener("change", () => onChange(input.value));
+    input.addEventListener("change", () => {
+      void onChange(input.value);
+    });
     if (type === "color") {
-      input.addEventListener("input", () => onChange(input.value));
+      input.addEventListener("input", () => {
+        void onChange(input.value);
+      });
     }
   }
 }
-
-export { PdfMcqSettingTab, AddCustomShapeModal, EditShapeIconModal };
