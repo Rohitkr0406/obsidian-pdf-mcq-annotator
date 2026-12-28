@@ -2,15 +2,15 @@
 // Plugin Settings Tab, Edit Icon Modal (for any existing shape), & Add Shape Modal
 // ============================================================================
 
-const { PluginSettingTab, Setting, Modal, Notice } = require("obsidian");
-const {
+import { PluginSettingTab, Setting, Modal, Notice } from "obsidian";
+import {
   DEFAULT_SHAPES,
   SHAPE_TEMPLATES,
   generateId,
   deepClone,
   normalizeKeyCombo,
-} = require("./constants");
-const { renderShapeInto } = require("./renderer");
+} from "./constants";
+import { renderShapeInto } from "./renderer";
 
 const ICON_REPLACEMENT_PRESETS = [
   { label: "✓ Modern Ring Tick", type: "svg-path", path: "M21.5 11.1 A9.5 9.5 0 1 1 16.5 3.6 M9 11.5 L12 14.5 L21.5 5", viewBox: "0 0 24 24", strokeWidth: 1.8 },
@@ -375,8 +375,8 @@ class PdfMcqSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
-    // --- Section 1: Storage & general ---
-    new Setting(containerEl).setName("Storage & general").setHeading();
+    // --- Section 1: Storage & behavior ---
+    new Setting(containerEl).setName("Storage & behavior").setHeading();
 
     new Setting(containerEl)
       .setName("JSON sidecar folder")
@@ -386,9 +386,9 @@ class PdfMcqSettingTab extends PluginSettingTab {
       .addText((text) =>
         text
           .setPlaceholder(".pdf-mcq-annotations")
-          .setValue(this.plugin.settings.storageFolder)
+          .setValue(this.plugin.pluginSettings.storageFolder)
           .onChange(async (val) => {
-            this.plugin.settings.storageFolder = val.trim() || ".pdf-mcq-annotations";
+            this.plugin.pluginSettings.storageFolder = val.trim() || ".pdf-mcq-annotations";
             await this.plugin.saveSettings();
           })
       );
@@ -397,8 +397,8 @@ class PdfMcqSettingTab extends PluginSettingTab {
       .setName("Start PDFs with annotation mode on")
       .setDesc("If disabled (recommended), toggle on via the toolbar power icon or command hotkey.")
       .addToggle((t) =>
-        t.setValue(this.plugin.settings.annotationModeDefault).onChange(async (val) => {
-          this.plugin.settings.annotationModeDefault = val;
+        t.setValue(this.plugin.pluginSettings.annotationModeDefault).onChange(async (val) => {
+          this.plugin.pluginSettings.annotationModeDefault = val;
           await this.plugin.saveSettings();
         })
       );
@@ -407,8 +407,8 @@ class PdfMcqSettingTab extends PluginSettingTab {
       .setName("Show live MCQ counter on toolbar")
       .setDesc("Displays compact ✓ tick, ✗ cross, and ✎ note counts on the toolbar.")
       .addToggle((t) =>
-        t.setValue(this.plugin.settings.showStatsBadge).onChange(async (val) => {
-          this.plugin.settings.showStatsBadge = val;
+        t.setValue(this.plugin.pluginSettings.showStatsBadge).onChange(async (val) => {
+          this.plugin.pluginSettings.showStatsBadge = val;
           await this.plugin.saveSettings();
           this.plugin.refreshAllSessions();
         })
@@ -432,8 +432,8 @@ class PdfMcqSettingTab extends PluginSettingTab {
         .setName(kb.name)
         .setDesc(kb.desc)
         .addText((text) =>
-          text.setValue(this.plugin.settings[kb.field] || "").onChange(async (val) => {
-            this.plugin.settings[kb.field] = normalizeKeyCombo(val);
+          text.setValue(this.plugin.pluginSettings[kb.field] || "").onChange(async (val) => {
+            this.plugin.pluginSettings[kb.field] = normalizeKeyCombo(val);
             await this.plugin.saveSettings();
             this.plugin.refreshAllSessions();
           })
@@ -454,7 +454,7 @@ class PdfMcqSettingTab extends PluginSettingTab {
           .setCta()
           .onClick(() => {
             new AddCustomShapeModal(this.app, this.plugin, async (newShape) => {
-              this.plugin.settings.shapes.push(newShape);
+              this.plugin.pluginSettings.shapes.push(newShape);
               await this.plugin.saveSettings();
               this.plugin.refreshAllSessions();
               this.display();
@@ -464,8 +464,8 @@ class PdfMcqSettingTab extends PluginSettingTab {
       )
       .addButton((btn) =>
         btn.setButtonText("Reset built-in shapes").onClick(async () => {
-          const customOnly = this.plugin.settings.shapes.filter((s) => !s.builtin);
-          this.plugin.settings.shapes = [...deepClone(DEFAULT_SHAPES), ...customOnly];
+          const customOnly = this.plugin.pluginSettings.shapes.filter((s) => !s.builtin);
+          this.plugin.pluginSettings.shapes = [...deepClone(DEFAULT_SHAPES), ...customOnly];
           await this.plugin.saveSettings();
           this.plugin.refreshAllSessions();
           this.display();
@@ -474,13 +474,13 @@ class PdfMcqSettingTab extends PluginSettingTab {
       );
 
     const keyCounts = new Map();
-    for (const sh of this.plugin.settings.shapes) {
+    for (const sh of this.plugin.pluginSettings.shapes) {
       const k = normalizeKeyCombo(sh.key);
       if (k) keyCounts.set(k, (keyCounts.get(k) || 0) + 1);
     }
 
-    for (let idx = 0; idx < this.plugin.settings.shapes.length; idx++) {
-      const shape = this.plugin.settings.shapes[idx];
+    for (let idx = 0; idx < this.plugin.pluginSettings.shapes.length; idx++) {
+      const shape = this.plugin.pluginSettings.shapes[idx];
       const card = containerEl.createDiv({ cls: "pmcq-shape-card" });
 
       const top = card.createDiv({ cls: "pmcq-shape-card-top" });
@@ -524,7 +524,7 @@ class PdfMcqSettingTab extends PluginSettingTab {
           cls: "pmcq-seg-btn pmcq-danger-btn pmcq-card-action-btn",
         });
         delBtn.onclick = async () => {
-          this.plugin.settings.shapes.splice(idx, 1);
+          this.plugin.pluginSettings.shapes.splice(idx, 1);
           await this.plugin.saveSettings();
           this.plugin.refreshAllSessions();
           this.display();
@@ -610,4 +610,4 @@ class PdfMcqSettingTab extends PluginSettingTab {
   }
 }
 
-module.exports = { PdfMcqSettingTab, AddCustomShapeModal, EditShapeIconModal };
+export { PdfMcqSettingTab, AddCustomShapeModal, EditShapeIconModal };

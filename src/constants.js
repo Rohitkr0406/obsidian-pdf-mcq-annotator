@@ -256,7 +256,7 @@ function isEditableTarget(el) {
   return false;
 }
 
-module.exports = {
+export {
   DEFAULT_SHAPES,
   SHAPE_TEMPLATES,
   DEFAULT_TEXT_STYLE,

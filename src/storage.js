@@ -2,7 +2,7 @@
 // JSON Sidecar Storage Backend (Handwriting-Natively-style)
 // ============================================================================
 
-const { normalizePath } = require("obsidian");
+import { normalizePath } from "obsidian";
 
 function fnv1aHash(str) {
   let hash = 0x811c9dc5;
@@ -218,7 +218,7 @@ class AnnotationStorage {
   }
 }
 
-module.exports = {
+export {
   fnv1aHash,
   createEmptyAnnotationDoc,
   AnnotationStorage,

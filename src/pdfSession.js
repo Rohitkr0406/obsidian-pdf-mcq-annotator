@@ -4,21 +4,21 @@
 // auto-remembered Excalidraw textbox styles, cursor stamping, and freehand ink.
 // ============================================================================
 
-const { Notice, normalizePath } = require("obsidian");
-const {
+import { Notice, normalizePath } from "obsidian";
+import {
   generateId,
   deepClone,
   matchesKeyEvent,
   hexToRgba,
   isEditableTarget,
-} = require("./constants");
-const {
+} from "./constants";
+import {
   SVG_NS,
   renderShapeInto,
   buildSmoothPath,
   hitTestStroke,
-} = require("./renderer");
-const { TextInspectorPanel } = require("./textInspector");
+} from "./renderer";
+import { TextInspectorPanel } from "./textInspector";
 
 // Crisp 24x24 Lucide-style icons built as safe SVG node descriptors (zero innerHTML)
 const TOOL_ICON_DEFS = {
@@ -151,7 +151,7 @@ class PdfAnnotationSession {
     }
 
     this.doc = null;
-    this.annotationMode = !!plugin.settings.annotationModeDefault;
+    this.annotationMode = !!plugin.pluginSettings.annotationModeDefault;
     this.activeTool = "select"; // select | pen | highlighter | eraser | stamp | text
     this.activeStampShapeId = null;
     this.toolbarCollapsed = false;
@@ -541,7 +541,7 @@ class PdfAnnotationSession {
       return;
     }
 
-    const settings = this.plugin.settings;
+    const settings = this.plugin.pluginSettings;
 
     // 1. Shape hotkeys — stamp immediately at cursor
     for (const shape of settings.shapes || []) {
@@ -645,7 +645,7 @@ class PdfAnnotationSession {
   addTextbox(pageNum, nx, ny, autoFocus = true) {
     this.pushHistory();
     const page = this.getPageData(pageNum, true);
-    const def = this.plugin.settings.defaultTextStyle || {};
+    const def = this.plugin.pluginSettings.defaultTextStyle || {};
     const boxWidth = def.width || 0.28;
     const clampedX = Math.max(0.02, Math.min(0.96 - boxWidth, nx));
     const clampedY = Math.max(0.02, Math.min(0.92, ny));
@@ -725,7 +725,7 @@ class PdfAnnotationSession {
     if (this.activeTool === "stamp" && this.activeStampShapeId) {
       e.preventDefault();
       e.stopPropagation();
-      const shape = (this.plugin.settings.shapes || []).find(
+      const shape = (this.plugin.pluginSettings.shapes || []).find(
         (s) => s.id === this.activeStampShapeId
       );
       if (shape) {
@@ -757,12 +757,12 @@ class PdfAnnotationSession {
         id: generateId("sk"),
         tool: this.activeTool,
         color: isHighlighter
-          ? this.plugin.settings.highlighterColor
-          : this.plugin.settings.penColor,
+          ? this.plugin.pluginSettings.highlighterColor
+          : this.plugin.pluginSettings.penColor,
         width: isHighlighter
-          ? this.plugin.settings.highlighterWidth
-          : this.plugin.settings.penWidth,
-        opacity: isHighlighter ? this.plugin.settings.highlighterOpacity : 1,
+          ? this.plugin.pluginSettings.highlighterWidth
+          : this.plugin.pluginSettings.penWidth,
+        opacity: isHighlighter ? this.plugin.pluginSettings.highlighterOpacity : 1,
         points: [[nx, ny]],
       };
       const page = this.getPageData(pageNum, true);
@@ -931,7 +931,7 @@ class PdfAnnotationSession {
     el.style.width = `${pixelSize}px`;
     el.style.height = `${pixelSize}px`;
 
-    const configuredShape = (this.plugin.settings.shapes || []).find(
+    const configuredShape = (this.plugin.pluginSettings.shapes || []).find(
       (s) => s.id === stamp.shapeId
     );
     const shapeDef = configuredShape || stamp.shapeSnapshot || { type: "svg-path" };
@@ -1213,12 +1213,12 @@ class PdfAnnotationSession {
   }
 
   async saveTextStyleAsDefault(styleObj, showNotice = false) {
-    if (!this.plugin.settings.defaultTextStyle) {
-      this.plugin.settings.defaultTextStyle = {};
+    if (!this.plugin.pluginSettings.defaultTextStyle) {
+      this.plugin.pluginSettings.defaultTextStyle = {};
     }
     for (const k of TEXT_STYLE_KEYS) {
       if (styleObj[k] !== undefined) {
-        this.plugin.settings.defaultTextStyle[k] = styleObj[k];
+        this.plugin.pluginSettings.defaultTextStyle[k] = styleObj[k];
       }
     }
     await this.plugin.saveSettings();
@@ -1308,7 +1308,7 @@ class PdfAnnotationSession {
       };
     }
 
-    const s = this.plugin.settings;
+    const s = this.plugin.pluginSettings;
     if (this.activeTool === "stamp" && this.activeStampShapeId) {
       const shape = (s.shapes || []).find((sh) => sh.id === this.activeStampShapeId);
       if (shape) {
@@ -1438,7 +1438,7 @@ class PdfAnnotationSession {
     bar.appendChild(this.createSep());
 
     // Icon-only core tools with shortcut badges kept
-    const s = this.plugin.settings;
+    const s = this.plugin.pluginSettings;
     const tools = [
       { id: "select", label: "Select", iconName: "select", key: s.selectKey },
       { id: "pen", label: "Pen", iconName: "pen", key: s.penKey },
@@ -1475,7 +1475,7 @@ class PdfAnnotationSession {
     penColor.value = s.penColor || "#3b82f6";
     penColor.title = "Pen color";
     penColor.oninput = (e) => {
-      this.plugin.settings.penColor = e.target.value;
+      this.plugin.pluginSettings.penColor = e.target.value;
       this.plugin.saveSettings();
     };
     const penWidth = doc.createElement("input");
@@ -1487,7 +1487,7 @@ class PdfAnnotationSession {
     penWidth.value = String(s.penWidth || 2.5);
     penWidth.title = "Pen width";
     penWidth.oninput = (e) => {
-      this.plugin.settings.penWidth = Number(e.target.value);
+      this.plugin.pluginSettings.penWidth = Number(e.target.value);
       this.plugin.saveSettings();
     };
     penControls.appendChild(penColor);
@@ -1740,7 +1740,7 @@ class PdfAnnotationSession {
     const md = this.plugin.storage.buildMistakeNotesMarkdown(
       this.pdfPath,
       this.doc,
-      this.plugin.settings.shapes
+      this.plugin.pluginSettings.shapes
     );
     const baseName = this.pdfPath.replace(/\.pdf$/i, "");
     const targetPath = normalizePath(`${baseName} - MCQ Review Notes.md`);
@@ -1759,4 +1759,4 @@ class PdfAnnotationSession {
   }
 }
 
-module.exports = { PdfAnnotationSession, TOOL_ICON_DEFS, createToolIconSvg, MODE_COLORS };
+export { PdfAnnotationSession, TOOL_ICON_DEFS, createToolIconSvg, MODE_COLORS };

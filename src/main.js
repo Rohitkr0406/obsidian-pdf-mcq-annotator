@@ -2,17 +2,17 @@
 // PDF MCQ Annotator — Main Obsidian Plugin Entry Point
 // ============================================================================
 
-const { Plugin, Notice } = require("obsidian");
-const { DEFAULT_SETTINGS, DEFAULT_SHAPES, DEFAULT_TEXT_STYLE, deepClone } = require("./constants");
-const { AnnotationStorage } = require("./storage");
-const { PdfAnnotationSession } = require("./pdfSession");
-const { PdfMcqSettingTab } = require("./settings");
+import { Plugin, Notice } from "obsidian";
+import { DEFAULT_SETTINGS, DEFAULT_SHAPES, DEFAULT_TEXT_STYLE, deepClone } from "./constants";
+import { AnnotationStorage } from "./storage";
+import { PdfAnnotationSession } from "./pdfSession";
+import { PdfMcqSettingTab } from "./settings";
 
 class PDFMcqAnnotatorPlugin extends Plugin {
   async onload() {
     await this.loadSettings();
 
-    this.storage = new AnnotationStorage(this.app, () => this.settings);
+    this.storage = new AnnotationStorage(this.app, () => this.pluginSettings);
     this.sessions = new Map(); // leaf -> PdfAnnotationSession
 
     // Settings tab
@@ -113,19 +113,19 @@ class PDFMcqAnnotatorPlugin extends Plugin {
 
   async loadSettings() {
     const saved = (await this.loadData()) || {};
-    this.settings = Object.assign(deepClone(DEFAULT_SETTINGS), saved);
-    if (!Array.isArray(this.settings.shapes) || this.settings.shapes.length === 0) {
-      this.settings.shapes = deepClone(DEFAULT_SHAPES);
+    this.pluginSettings = Object.assign(deepClone(DEFAULT_SETTINGS), saved);
+    if (!Array.isArray(this.pluginSettings.shapes) || this.pluginSettings.shapes.length === 0) {
+      this.pluginSettings.shapes = deepClone(DEFAULT_SHAPES);
     }
-    this.settings.defaultTextStyle = Object.assign(
+    this.pluginSettings.defaultTextStyle = Object.assign(
       deepClone(DEFAULT_TEXT_STYLE),
       saved.defaultTextStyle || {}
     );
 
     // One-time migration: update built-in tick/cross/circle shapes to hand-drawn calligraphic SVGs while keeping existing colors & keys untouched
-    if (!this.settings._calligraphicIconsV113) {
+    if (!this.pluginSettings._calligraphicIconsV113) {
       let migrated = false;
-      for (const sh of this.settings.shapes) {
+      for (const sh of this.pluginSettings.shapes) {
         if (sh.id === "tick" || sh.id === "cross" || sh.id === "circle") {
           const def = DEFAULT_SHAPES.find((d) => d.id === sh.id);
           if (def) {
@@ -137,7 +137,7 @@ class PDFMcqAnnotatorPlugin extends Plugin {
           }
         }
       }
-      this.settings._calligraphicIconsV113 = true;
+      this.pluginSettings._calligraphicIconsV113 = true;
       if (migrated) {
         await this.saveSettings();
       }
@@ -145,7 +145,7 @@ class PDFMcqAnnotatorPlugin extends Plugin {
   }
 
   async saveSettings() {
-    await this.saveData(this.settings);
+    await this.saveData(this.pluginSettings);
   }
 
   getActiveSession() {
@@ -203,4 +203,4 @@ class PDFMcqAnnotatorPlugin extends Plugin {
   }
 }
 
-module.exports = PDFMcqAnnotatorPlugin;
+export default PDFMcqAnnotatorPlugin;

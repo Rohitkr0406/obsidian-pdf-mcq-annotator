@@ -219,7 +219,7 @@ function hitTestStroke(stroke, nx, ny, threshold = 0.015) {
   return false;
 }
 
-module.exports = {
+export {
   SVG_NS,
   sanitizeSvgMarkup,
   renderShapeInto,

@@ -2,10 +2,10 @@
 // Excalidraw-Style Floating Textbox Inspector Panel
 // ============================================================================
 
-const {
+import {
   EXCALIDRAW_TEXT_COLORS,
   EXCALIDRAW_BG_COLORS,
-} = require("./constants");
+} from "./constants";
 
 class TextInspectorPanel {
   constructor(parentEl, callbacks) {
@@ -290,4 +290,4 @@ class TextInspectorPanel {
   }
 }
 
-module.exports = { TextInspectorPanel };
+export { TextInspectorPanel };
