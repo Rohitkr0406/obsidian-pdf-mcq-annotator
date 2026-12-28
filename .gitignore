@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Obsidian local plugin data (never commit personal settings)
+data.json
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Backup folders
+_backup_*/
+backup/
+backups/
+*.bak
+
+# Logs & temporary files
+npm-debug.log*
+*.log

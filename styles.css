@@ -1,0 +1,780 @@
+/* ============================================================================
+   PDF MCQ Annotator v1.1.0 — Stylesheet
+   Compact icon-only toolbar + collapsible mode-colored floating pill
+   ============================================================================ */
+
+/* Page overlay container mounted inside each PDF.js .page element */
+.pmcq-page-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  pointer-events: none;
+  overflow: visible;
+  user-select: none;
+}
+
+.pmcq-page-overlay.pmcq-mode-draw {
+  pointer-events: auto;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.pmcq-page-overlay.pmcq-mode-eraser {
+  pointer-events: auto;
+  cursor: cell;
+  touch-action: none;
+}
+
+.pmcq-page-overlay.pmcq-mode-stamp {
+  pointer-events: auto;
+  cursor: crosshair;
+}
+
+.pmcq-page-overlay.pmcq-mode-text {
+  pointer-events: auto;
+  cursor: text;
+}
+
+/* Freehand SVG Ink Layer */
+.pmcq-ink-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.pmcq-ink-layer path.pmcq-stroke {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.pmcq-page-overlay.pmcq-mode-eraser .pmcq-ink-layer path.pmcq-stroke {
+  pointer-events: stroke;
+  cursor: cell;
+}
+
+.pmcq-ink-layer path.pmcq-stroke.pmcq-highlighter {
+  mix-blend-mode: multiply;
+}
+
+.theme-dark .pmcq-ink-layer path.pmcq-stroke.pmcq-highlighter {
+  mix-blend-mode: screen;
+}
+
+/* Stamp Elements (Tick, Cross, Circle, Custom SVG / Symbol) */
+.pmcq-stamp {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  line-height: 1;
+  transition: filter 0.1s ease;
+  box-sizing: border-box;
+}
+
+.pmcq-active .pmcq-stamp {
+  pointer-events: auto;
+  cursor: grab;
+}
+
+.pmcq-active .pmcq-stamp:active {
+  cursor: grabbing;
+}
+
+.pmcq-stamp.pmcq-selected {
+  outline: 2px dashed var(--interactive-accent, #7c3aed);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+.pmcq-stamp svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+
+.pmcq-stamp-symbol {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  font-weight: 700;
+  line-height: 1;
+  text-align: center;
+}
+
+@keyframes pmcq-pop {
+  0% { transform: translate(-50%, -50%) scale(0.55); opacity: 0.3; }
+  70% { transform: translate(-50%, -50%) scale(1.1); opacity: 1; }
+  100% { transform: translate(-50%, -50%) scale(1); opacity: 1; }
+}
+
+.pmcq-stamp.pmcq-just-placed {
+  animation: pmcq-pop 0.16s ease-out;
+}
+
+/* Excalidraw-Style Textbox */
+.pmcq-textbox {
+  position: absolute;
+  min-width: 84px;
+  min-height: 28px;
+  box-sizing: border-box;
+  pointer-events: none;
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+}
+
+.pmcq-active .pmcq-textbox {
+  pointer-events: auto;
+}
+
+.pmcq-textbox-drag-handle {
+  position: absolute;
+  top: -12px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 34px;
+  height: 10px;
+  border-radius: 5px;
+  background: var(--interactive-accent, #7c3aed);
+  opacity: 0;
+  cursor: grab;
+  transition: opacity 0.12s ease;
+  z-index: 2;
+}
+
+.pmcq-textbox:hover .pmcq-textbox-drag-handle,
+.pmcq-textbox.pmcq-selected .pmcq-textbox-drag-handle,
+.pmcq-textbox.pmcq-editing .pmcq-textbox-drag-handle {
+  opacity: 0.85;
+}
+
+.pmcq-textbox-drag-handle:active {
+  cursor: grabbing;
+}
+
+.pmcq-textbox-content {
+  width: 100%;
+  min-height: 1.4em;
+  outline: none;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: break-word;
+  line-height: 1.35;
+  cursor: grab;
+  user-select: none;
+}
+
+.pmcq-textbox.pmcq-editing .pmcq-textbox-content {
+  cursor: text;
+  user-select: text;
+}
+
+.pmcq-textbox.pmcq-selected,
+.pmcq-textbox.pmcq-editing {
+  box-shadow: 0 0 0 2px var(--interactive-accent, #7c3aed), 0 4px 14px rgba(0, 0, 0, 0.22);
+}
+
+.pmcq-textbox-content:empty::before {
+  content: attr(data-placeholder);
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.pmcq-textbox-resize {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  background: var(--interactive-accent, #7c3aed);
+  border: 2px solid var(--background-primary, #1e1e1e);
+  cursor: nwse-resize;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  z-index: 3;
+}
+
+.pmcq-textbox:hover .pmcq-textbox-resize,
+.pmcq-textbox.pmcq-selected .pmcq-textbox-resize,
+.pmcq-textbox.pmcq-editing .pmcq-textbox-resize {
+  opacity: 1;
+}
+
+/* Excalidraw Font Families */
+.pmcq-font-hand {
+  font-family: "Virgil", "Excalifont", "Caveat", "Segoe Print", "Bradley Hand", "Comic Sans MS", cursive;
+}
+.pmcq-font-sans {
+  font-family: var(--font-interface, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+}
+.pmcq-font-mono {
+  font-family: var(--font-monospace, "Cascadia Code", "JetBrains Mono", "Fira Code", Consolas, monospace);
+}
+.pmcq-font-serif {
+  font-family: Georgia, "Times New Roman", Cambria, serif;
+}
+
+/* ============================================================================
+   Compact Icon-Only Floating Toolbar + Collapsed Mode-Colored Pill
+   ============================================================================ */
+.pmcq-toolbar {
+  position: absolute;
+  top: 44px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 6px;
+  border-radius: 9px;
+  background: var(--background-secondary, #1a1a1a);
+  border: 1px solid var(--background-modifier-border, #333);
+  box-shadow: 0 5px 18px rgba(0, 0, 0, 0.38);
+  color: var(--text-normal, #e5e5e5);
+  font-size: 11px;
+  max-width: calc(100% - 20px);
+  flex-wrap: nowrap;
+  user-select: none;
+}
+
+/* Collapsed single rounded icon state */
+.pmcq-toolbar.pmcq-collapsed {
+  padding: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  justify-content: center;
+  border: 2px solid rgba(255, 255, 255, 0.22);
+  cursor: pointer;
+  transition: transform 0.12s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.pmcq-toolbar.pmcq-collapsed:hover {
+  transform: translateX(-50%) scale(1.08);
+}
+
+.pmcq-toolbar.pmcq-collapsed.pmcq-dragged:hover {
+  transform: scale(1.08);
+}
+
+.pmcq-collapsed-inner {
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  position: relative;
+}
+
+.pmcq-collapsed-inner svg {
+  width: 17px;
+  height: 17px;
+  display: block;
+}
+
+.pmcq-collapsed-badge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  font-size: 8px;
+  font-weight: 800;
+  padding: 1px 3px;
+  border-radius: 4px;
+  background: #111111;
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.pmcq-toolbar-drag {
+  cursor: move;
+  opacity: 0.45;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
+.pmcq-toolbar-drag:hover {
+  opacity: 1;
+}
+
+.pmcq-toolbar-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--background-modifier-border, #333);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.pmcq-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 26px;
+  min-width: 26px;
+  padding: 0 4px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-normal, #e5e5e5);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 500;
+  transition: background 0.12s ease, border-color 0.12s ease;
+  position: relative;
+  flex-shrink: 0;
+}
+
+.pmcq-btn svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+  flex-shrink: 0;
+}
+
+.pmcq-btn:hover {
+  background: var(--background-modifier-hover, rgba(255, 255, 255, 0.1));
+}
+
+.pmcq-btn.pmcq-btn-active {
+  background: var(--interactive-accent, #7c3aed);
+  color: var(--text-on-accent, #ffffff);
+}
+
+/* Mode-specific active highlight colors on expanded toolbar too */
+.pmcq-btn.pmcq-btn-active[data-pmcq-tool="select"] { background: #16a34a; color: #fff; }
+.pmcq-btn.pmcq-btn-active[data-pmcq-tool="pen"] { background: #2563eb; color: #fff; }
+.pmcq-btn.pmcq-btn-active[data-pmcq-tool="highlighter"] { background: #d97706; color: #fff; }
+.pmcq-btn.pmcq-btn-active[data-pmcq-tool="eraser"] { background: #dc2626; color: #fff; }
+.pmcq-btn.pmcq-btn-active[data-pmcq-tool="text"] { background: #7c3aed; color: #fff; }
+
+.pmcq-btn.pmcq-toggle-btn {
+  width: 26px;
+  padding: 0;
+  border: 1px solid var(--background-modifier-border, #444);
+  color: var(--text-muted, #9ca3af);
+}
+
+.pmcq-btn.pmcq-toggle-btn.pmcq-on {
+  background: #16a34a;
+  color: #ffffff;
+  border-color: #15803d;
+}
+
+.pmcq-key-badge {
+  font-size: 8px;
+  font-weight: 700;
+  padding: 1px 3px;
+  border-radius: 3px;
+  background: rgba(128, 128, 128, 0.28);
+  text-transform: uppercase;
+  line-height: 1;
+}
+
+.pmcq-btn.pmcq-btn-active .pmcq-key-badge {
+  background: rgba(0, 0, 0, 0.28);
+  color: #ffffff;
+}
+
+.pmcq-pen-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 2px;
+}
+
+.pmcq-color-input {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--background-modifier-border, #555);
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.pmcq-width-slider {
+  width: 34px;
+  accent-color: var(--interactive-accent, #7c3aed);
+  cursor: pointer;
+}
+
+.pmcq-stats-compact {
+  font-size: 10px;
+  color: var(--text-muted, #9ca3af);
+  padding: 0 3px;
+  white-space: nowrap;
+  letter-spacing: -0.2px;
+}
+
+.pmcq-save-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #22c55e;
+  display: inline-block;
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.pmcq-save-dot.pmcq-saving {
+  background: #f59e0b;
+}
+
+/* ============================================================================
+   Excalidraw-Style Floating Text Inspector Panel
+   ============================================================================ */
+.pmcq-text-inspector {
+  position: absolute;
+  top: 90px;
+  right: 14px;
+  z-index: 85;
+  width: 242px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--background-secondary, #1e1e1e);
+  border: 1px solid var(--background-modifier-border, #3a3a3a);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
+  color: var(--text-normal, #e5e5e5);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  user-select: none;
+}
+
+.pmcq-inspector-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  font-size: 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--background-modifier-border, #333);
+}
+
+.pmcq-inspector-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pmcq-inspector-label {
+  font-size: 11px;
+  color: var(--text-muted, #9ca3af);
+  font-weight: 500;
+}
+
+.pmcq-swatch-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.pmcq-swatch {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  border: 1.5px solid var(--background-modifier-border, #555);
+  cursor: pointer;
+  padding: 0;
+  position: relative;
+}
+
+.pmcq-swatch.pmcq-swatch-active {
+  outline: 2px solid var(--interactive-accent, #7c3aed);
+  outline-offset: 1px;
+}
+
+.pmcq-swatch-transparent {
+  background: linear-gradient(45deg, #ccc 25%, transparent 25%, transparent 75%, #ccc 75%),
+              linear-gradient(45deg, #ccc 25%, #fff 25%, #fff 75%, #ccc 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 4px 4px;
+}
+
+.pmcq-seg-group {
+  display: flex;
+  gap: 4px;
+}
+
+.pmcq-seg-btn {
+  flex: 1;
+  height: 26px;
+  border-radius: 5px;
+  border: 1px solid var(--background-modifier-border, #444);
+  background: var(--background-primary, #141414);
+  color: var(--text-normal, #e5e5e5);
+  cursor: pointer;
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+}
+
+.pmcq-seg-btn:hover {
+  background: var(--background-modifier-hover, #2a2a2a);
+}
+
+.pmcq-seg-btn.pmcq-seg-active {
+  background: var(--interactive-accent, #7c3aed);
+  color: var(--text-on-accent, #ffffff);
+  border-color: var(--interactive-accent, #7c3aed);
+}
+
+.pmcq-inspector-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pmcq-inspector-actions {
+  display: flex;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--background-modifier-border, #333);
+}
+
+.pmcq-danger-btn {
+  background: rgba(239, 68, 68, 0.16);
+  color: #ef4444;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+.pmcq-danger-btn:hover {
+  background: #ef4444;
+  color: #ffffff;
+}
+
+/* ============================================================================
+   Plugin Settings Tab
+   ============================================================================ */
+.pmcq-shape-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: var(--background-secondary, #1e1e1e);
+  border: 1px solid var(--background-modifier-border, #3a3a3a);
+}
+
+.pmcq-shape-card-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.pmcq-shape-preview {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  background: var(--background-primary, #111);
+  border: 1px solid var(--background-modifier-border, #3a3a3a);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.pmcq-shape-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.pmcq-shape-title {
+  font-weight: 600;
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pmcq-shape-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pmcq-shape-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.pmcq-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-muted, #9ca3af);
+}
+
+.pmcq-field input,
+.pmcq-field select,
+.pmcq-field textarea {
+  font-size: 12px;
+  padding: 4px 6px;
+  border-radius: 4px;
+}
+
+.pmcq-template-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 10px 0;
+}
+
+.pmcq-template-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--background-modifier-border, #444);
+  background: var(--background-secondary, #222);
+  color: var(--text-normal, #eee);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.pmcq-template-chip:hover {
+  border-color: var(--interactive-accent, #7c3aed);
+}
+
+
+/* Smooth Spring Collapse / Expand Animations */
+@keyframes pmcq-toolbar-expand {
+  0% { opacity: 0.35; transform: scale(0.76); }
+  70% { opacity: 1; transform: scale(1.02); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+@keyframes pmcq-toolbar-expand-centered {
+  0% { opacity: 0.35; transform: translateX(-50%) scale(0.76); }
+  70% { opacity: 1; transform: translateX(-50%) scale(1.02); }
+  100% { opacity: 1; transform: translateX(-50%) scale(1); }
+}
+
+@keyframes pmcq-pill-collapse {
+  0% { opacity: 0.45; transform: scale(1.38); }
+  70% { opacity: 1; transform: scale(0.93); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+@keyframes pmcq-pill-collapse-centered {
+  0% { opacity: 0.45; transform: translateX(-50%) scale(1.38); }
+  70% { opacity: 1; transform: translateX(-50%) scale(0.93); }
+  100% { opacity: 1; transform: translateX(-50%) scale(1); }
+}
+
+.pmcq-toolbar.pmcq-anim-expand {
+  animation: pmcq-toolbar-expand-centered 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.pmcq-toolbar.pmcq-dragged.pmcq-anim-expand {
+  animation: pmcq-toolbar-expand 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.pmcq-toolbar.pmcq-collapsed.pmcq-anim-collapse {
+  animation: pmcq-pill-collapse-centered 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.pmcq-toolbar.pmcq-collapsed.pmcq-dragged.pmcq-anim-collapse {
+  animation: pmcq-pill-collapse 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* ============================================================================
+   Utility Classes (avoid static inline style assignments)
+   ============================================================================ */
+.pmcq-rel-container {
+  position: relative;
+}
+
+.pmcq-hidden {
+  display: none;
+}
+
+.pmcq-svg-fit {
+  width: 100%;
+  height: 100%;
+}
+
+.pmcq-icon-wrap-14 {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pmcq-icon-wrap-18 {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pmcq-toolbar.pmcq-dragged {
+  transform: none;
+}
+
+.pmcq-origin-left {
+  transform-origin: left center;
+}
+
+.pmcq-origin-right {
+  transform-origin: right center;
+}
+
+.pmcq-origin-center {
+  transform-origin: center center;
+}
+
+.pmcq-bg-transparent {
+  background-color: transparent;
+}
+
+.pmcq-border-none {
+  border: 1px solid transparent;
+}
+
+.pmcq-modal-label {
+  margin-bottom: 4px;
+}
+
+.pmcq-preview-row {
+  margin-bottom: 12px;
+}
+
+.pmcq-full-width-input {
+  width: 100%;
+}
+
+.pmcq-dup-key-warn {
+  color: var(--text-error, #ef4444);
+  font-size: 11px;
+}
+
+.pmcq-card-action-btn {
+  flex: none;
+  padding: 0 10px;
+}

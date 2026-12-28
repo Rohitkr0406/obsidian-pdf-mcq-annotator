@@ -1,0 +1,10 @@
+{
+  "id": "pdf-mcq-annotator",
+  "name": "PDF MCQ Annotator",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "Annotate PDFs with customizable keyboard stamps, Excalidraw-style notes, freehand ink, and JSON sidecar storage.",
+  "author": "Rohit Kumar",
+  "authorUrl": "https://github.com/Rohitkr0406",
+  "isDesktopOnly": false
+}
