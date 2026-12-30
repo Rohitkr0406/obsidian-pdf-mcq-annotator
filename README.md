@@ -10,7 +10,7 @@ A fast, keyboard-driven PDF annotation plugin for Obsidian designed for solving 
 - **Smooth freehand ink & highlighter** — Draw directly on PDF pages with quadratic Bezier smoothing, adjustable pen color and width, translucent highlighter (with dark/light mode blending), and stroke/stamp/note eraser.
 - **Compact collapsible floating toolbar** — Icon-only toolbar with keybinding badges, live MCQ counter (`✓` / `✗` / `✎`), undo/redo (`Ctrl+Z` / `Ctrl+Y`), save indicator dot, drag positioning, and a collapsible mode-colored floating pill.
 - **Non-destructive JSON sidecar storage** — Original PDF files are never modified. Lightweight JSON sidecars sync cleanly across devices and automatically migrate when a PDF is renamed or moved inside Obsidian.
-- **Markdown review export** — Export a structured review sheet (`<PDF Name> - MCQ Review Notes.md`) with summary counts and all mistake notes linked back via `[[file.pdf#page=N]]` deep links.
+- **Markdown review export** — Export a structured review sheet (`<PDF Name> - MCQ Review Notes.md`) with summary counts and all mistake notes linked back via `[[file.pdf#page=N]]` deep links. Re-exporting updates only the managed section (`<!-- pdf-mcq-annotator:start -->` / `<!-- pdf-mcq-annotator:end -->`) or asks before modifying an existing unmarked note.
 - **Desktop & mobile friendly** — Built with Obsidian's native plugin APIs (`isDesktopOnly: false`).
 
 ## Default Hotkeys
@@ -49,16 +49,23 @@ Open **Settings → PDF MCQ Annotator**:
 - Annotations are saved automatically (debounced) as JSON files inside `.pdf-mcq-annotations/` in your vault (configurable under **Settings → PDF MCQ Annotator → JSON sidecar folder**).
 - Sidecar filenames combine a sanitized PDF path suffix with a deterministic FNV-1a hash (`<path>__<hash>.json`) to avoid collisions while staying human-readable.
 - Original `.pdf` files are never altered.
-- Renaming or moving a PDF inside Obsidian automatically migrates its sidecar JSON file so your annotations stay linked.
+- Renaming or moving a PDF inside Obsidian automatically migrates its sidecar JSON file (reconciling unsaved edits and backing up conflicting destinations).
 - Click the **Export** icon on the toolbar (or run **Export PDF MCQ mistake notes to Markdown**) to generate `<PDF Name> - MCQ Review Notes.md`.
+- **Custom SVG security:** User-supplied `svg-code` stamps are parsed via `DOMParser` and reconstructed using a strict element/attribute allowlist that permits safe geometry, gradients, and local-only `#id` references while rejecting scripts, `style`, `href`/`src`, external `url(...)` values, and HTML/navigation elements.
+- **Data integrity:** Sidecars are validated on load (`version: 1`). Corrupt or externally modified files are never silently overwritten; conflicts prompt for resolution with automatic backups.
+- **Folder migration:** Changing the JSON sidecar folder requires clicking **Apply & migrate**, which validates the path, checks for collisions, copies and verifies files, and rolls back on failure.
+- **Save indicator dot:** Green = saved, amber = unsaved/saving, red = save error (click to retry), purple = sync conflict (click to resolve), red ring = corrupt/unreadable file (click to inspect/recover).
 
 ## Installation
 
-### From Obsidian Community Plugins (once listed)
+### From Obsidian Community Plugins
+
+Official listing: https://community.obsidian.md/plugins/pdf-mcq-annotator
 
 1. Open **Settings → Community plugins** in Obsidian.
 2. Disable **Restricted mode** if prompted.
-3. Click **Browse**, search for **PDF MCQ Annotator**, and click **Install**, then **Enable**.
+3. Click **Browse**, search for **PDF MCQ Annotator**, and click **Install**, then **Enable** (or use **Add to Obsidian** on the official listing page).
+4. Once synced into the in-app directory, updates arrive automatically.
 
 ### Manual Installation
 

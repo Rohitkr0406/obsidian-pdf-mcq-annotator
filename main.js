@@ -28,7 +28,7 @@ __export(main_exports, {
   default: () => PDFMcqAnnotatorPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian4 = require("obsidian");
+var import_obsidian5 = require("obsidian");
 
 // src/constants.ts
 var DEFAULT_SHAPES = [
@@ -255,49 +255,268 @@ function isEditableTarget(el) {
 }
 
 // src/pdfSession.ts
+var import_obsidian3 = require("obsidian");
+
+// src/modals.ts
 var import_obsidian = require("obsidian");
+var ConflictResolutionModal = class extends import_obsidian.Modal {
+  constructor(app, pdfPath, conflict, onResolve) {
+    super(app);
+    this.pdfPath = pdfPath;
+    this.conflict = conflict;
+    this.onResolve = onResolve;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: "Annotation sync conflict" });
+    contentEl.createEl("p", {
+      text: `The annotation sidecar for "${this.pdfPath}" changed externally while you had unsaved edits.`
+    });
+    contentEl.createEl("p", {
+      text: this.conflict.diskValid ? "Choose how to resolve this conflict. A backup copy of the other version is always saved." : `The external version could not be validated (${this.conflict.diskReason ?? "unknown error"}). Keeping local will back up the external bytes.`,
+      cls: "pmcq-inspector-label"
+    });
+    const setting = new import_obsidian.Setting(contentEl).addButton(
+      (btn) => btn.setButtonText("Keep local (back up external)").setCta().onClick(() => {
+        this.close();
+        this.onResolve("keep-local");
+      })
+    ).addButton(
+      (btn) => btn.setButtonText("Keep both (save local copy)").onClick(() => {
+        this.close();
+        this.onResolve("keep-both");
+      })
+    );
+    if (this.conflict.diskValid) {
+      setting.addButton(
+        (btn) => btn.setButtonText("Use disk version (back up local)").onClick(() => {
+          this.close();
+          this.onResolve("use-disk");
+        })
+      );
+    }
+    new import_obsidian.Setting(contentEl).addButton(
+      (btn) => btn.setButtonText("Decide later").onClick(() => this.close())
+    );
+  }
+};
+var CorruptSidecarModal = class extends import_obsidian.Modal {
+  constructor(app, pdfPath, reason, onBackupAndReset) {
+    super(app);
+    this.pdfPath = pdfPath;
+    this.reason = reason;
+    this.onBackupAndReset = onBackupAndReset;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: "Annotation file could not be loaded" });
+    contentEl.createEl("p", {
+      text: `The sidecar for "${this.pdfPath}" is protected in read-only mode so existing bytes are never overwritten.`
+    });
+    contentEl.createEl("p", {
+      text: `Reason: ${this.reason}`,
+      cls: "pmcq-dup-key-warn"
+    });
+    new import_obsidian.Setting(contentEl).addButton(
+      (btn) => btn.setButtonText("Back up corrupt file & start fresh").setWarning().onClick(() => {
+        this.close();
+        this.onBackupAndReset();
+      })
+    ).addButton((btn) => btn.setButtonText("Keep read-only").onClick(() => this.close()));
+  }
+};
+var ExportConflictModal = class extends import_obsidian.Modal {
+  constructor(app, targetPath, onChoose) {
+    super(app);
+    this.decided = false;
+    this.targetPath = targetPath;
+    this.onChoose = onChoose;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: "Existing review note found" });
+    contentEl.createEl("p", {
+      text: `"${this.targetPath}" already exists without managed export markers. Choose how to export without losing handwritten notes.`
+    });
+    new import_obsidian.Setting(contentEl).addButton(
+      (btn) => btn.setButtonText("Append managed section").setCta().onClick(() => {
+        this.decided = true;
+        this.close();
+        this.onChoose("append");
+      })
+    ).addButton(
+      (btn) => btn.setButtonText("Create new copy").onClick(() => {
+        this.decided = true;
+        this.close();
+        this.onChoose("new-copy");
+      })
+    );
+    new import_obsidian.Setting(contentEl).addButton(
+      (btn) => btn.setButtonText("Replace entire file").setWarning().onClick(() => {
+        this.decided = true;
+        this.close();
+        this.onChoose("replace");
+      })
+    ).addButton(
+      (btn) => btn.setButtonText("Cancel").onClick(() => {
+        this.decided = true;
+        this.close();
+        this.onChoose("cancel");
+      })
+    );
+  }
+  onClose() {
+    if (!this.decided) {
+      this.onChoose("cancel");
+    }
+  }
+};
 
 // src/renderer.ts
 var SVG_NS = "http://www.w3.org/2000/svg";
-var BLOCKED_SVG_TAGS = /* @__PURE__ */ new Set([
-  "script",
-  "foreignobject",
-  "iframe",
-  "object",
-  "embed",
-  "style",
-  "animate",
-  "set"
+var COMMON_ALLOWED_ATTRS = /* @__PURE__ */ new Set([
+  "id",
+  "class",
+  "fill",
+  "fill-opacity",
+  "fill-rule",
+  "stroke",
+  "stroke-width",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "stroke-miterlimit",
+  "stroke-dasharray",
+  "stroke-dashoffset",
+  "stroke-opacity",
+  "opacity",
+  "transform",
+  "clip-rule",
+  "clip-path",
+  "color",
+  "vector-effect",
+  "display",
+  "visibility"
 ]);
+var ALLOWED_SVG_ELEMENTS = {
+  svg: /* @__PURE__ */ new Set(["viewbox", "width", "height", "preserveaspectratio", "xmlns"]),
+  g: /* @__PURE__ */ new Set([]),
+  path: /* @__PURE__ */ new Set(["d"]),
+  circle: /* @__PURE__ */ new Set(["cx", "cy", "r"]),
+  ellipse: /* @__PURE__ */ new Set(["cx", "cy", "rx", "ry"]),
+  rect: /* @__PURE__ */ new Set(["x", "y", "width", "height", "rx", "ry"]),
+  line: /* @__PURE__ */ new Set(["x1", "y1", "x2", "y2"]),
+  polyline: /* @__PURE__ */ new Set(["points"]),
+  polygon: /* @__PURE__ */ new Set(["points"]),
+  defs: /* @__PURE__ */ new Set([]),
+  lineargradient: /* @__PURE__ */ new Set(["x1", "y1", "x2", "y2", "gradientunits", "gradienttransform", "spreadmethod"]),
+  radialgradient: /* @__PURE__ */ new Set(["cx", "cy", "r", "fx", "fy", "fr", "gradientunits", "gradienttransform", "spreadmethod"]),
+  stop: /* @__PURE__ */ new Set(["offset", "stop-color", "stop-opacity"]),
+  clippath: /* @__PURE__ */ new Set(["clippathunits"]),
+  title: /* @__PURE__ */ new Set([]),
+  desc: /* @__PURE__ */ new Set([])
+};
+var PAINT_OR_REF_ATTRS = /* @__PURE__ */ new Set(["fill", "stroke", "clip-path", "stop-color"]);
+var SAFE_COLOR_VALUE = /^(none|currentcolor|transparent|#[0-9a-f]{3,8}|[a-z]+|(rgb|rgba|hsl|hsla)\([0-9.,%\s/+]+\))$/i;
+var SAFE_LOCAL_URL = /^url\(\s*#([a-zA-Z_][\w-]*)\s*\)$/;
+var SAFE_TRANSFORM = /^(matrix|translate|scale|rotate|skewx|skewy|[\s,0-9.e+-]|\(|\))+$/i;
+var DANGEROUS_XML_DECL = /<!\s*(doctype|entity)\b/i;
+var svgIdScopeCounter = 0;
+function stripControlCharsAndWhitespace(raw) {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code > 32) out += raw[i];
+  }
+  return out;
+}
 function sanitizeSvgMarkup(raw) {
   if (!raw || typeof raw !== "string") return "";
-  return raw.replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "").replace(/<foreignObject[\s\S]*?>[\s\S]*?<\/foreignObject>/gi, "").trim();
+  if (DANGEROUS_XML_DECL.test(raw)) return "";
+  return raw.replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "").replace(/<foreignObject[\s\S]*?>[\s\S]*?<\/foreignObject>/gi, "").replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, "").trim();
 }
-function cloneSafeSvgNode(node, doc) {
+function collectDefinedIds(node, out) {
+  const tag = (node.tagName || "").toLowerCase();
+  if (tag in ALLOWED_SVG_ELEMENTS) {
+    const id = node.getAttribute("id");
+    if (id && /^[a-zA-Z_][\w-]*$/.test(id)) {
+      out.add(id);
+    }
+    for (const child of Array.from(node.children)) {
+      collectDefinedIds(child, out);
+    }
+  }
+}
+function isSafePaintOrRefValue(attrName, rawVal, definedIds, scopePrefix) {
+  const trimmed = rawVal.trim();
+  const compactLower = stripControlCharsAndWhitespace(trimmed).toLowerCase();
+  if (compactLower.includes("javascript:") || compactLower.includes("vbscript:") || compactLower.includes("data:") || compactLower.includes("expression(")) {
+    return { safe: false, value: "" };
+  }
+  const urlMatch = trimmed.match(SAFE_LOCAL_URL);
+  if (urlMatch) {
+    if (attrName === "stop-color") return { safe: false, value: "" };
+    const refId = urlMatch[1];
+    if (!definedIds.has(refId)) return { safe: false, value: "" };
+    return { safe: true, value: `url(#${scopePrefix}${refId})` };
+  }
+  if (compactLower.includes("url(") || compactLower.includes("@import")) {
+    return { safe: false, value: "" };
+  }
+  if (attrName === "clip-path") {
+    return trimmed.toLowerCase() === "none" ? { safe: true, value: "none" } : { safe: false, value: "" };
+  }
+  if (SAFE_COLOR_VALUE.test(trimmed)) {
+    return { safe: true, value: trimmed };
+  }
+  return { safe: false, value: "" };
+}
+function cloneSafeSvgNode(node, doc, definedIds, scopePrefix) {
   if (node.nodeType === 3) {
     return doc.createTextNode(node.textContent ?? "");
   }
-  if (node.nodeType !== 1 || !(node instanceof Element)) return null;
-  const tagName = (node.tagName || "").toLowerCase();
-  if (BLOCKED_SVG_TAGS.has(tagName)) return null;
-  const el = doc.createElementNS(SVG_NS, node.tagName);
-  for (const attr of Array.from(node.attributes)) {
+  if (node.nodeType !== 1) return null;
+  const srcEl = node;
+  const tagName = (srcEl.tagName || "").toLowerCase();
+  const tagAllowedAttrs = ALLOWED_SVG_ELEMENTS[tagName];
+  if (!tagAllowedAttrs) return null;
+  const el = doc.createElementNS(SVG_NS, tagName === "lineargradient" ? "linearGradient" : tagName === "radialgradient" ? "radialGradient" : tagName === "clippath" ? "clipPath" : tagName);
+  for (const attr of Array.from(srcEl.attributes)) {
     const name = attr.name.toLowerCase();
-    const rawVal = attr.value || "";
-    let val = "";
-    for (let i = 0; i < rawVal.length; i++) {
-      const code = rawVal.charCodeAt(i);
-      if (code > 32) val += rawVal[i];
+    if (name.startsWith("on") || name === "style" || name === "href" || name === "xlink:href" || name === "src") {
+      continue;
     }
-    val = val.toLowerCase();
-    if (name.startsWith("on")) continue;
-    if ((name === "href" || name === "xlink:href" || name === "src") && !val.startsWith("#") && (val.startsWith("javascript:") || val.startsWith("vbscript:") || val.startsWith("data:"))) {
+    if (!COMMON_ALLOWED_ATTRS.has(name) && !tagAllowedAttrs.has(name)) {
+      continue;
+    }
+    if (name === "id") {
+      const id = attr.value.trim();
+      if (/^[a-zA-Z_][\w-]*$/.test(id) && definedIds.has(id)) {
+        el.setAttribute("id", `${scopePrefix}${id}`);
+      }
+      continue;
+    }
+    if (name === "transform" || name === "gradienttransform") {
+      if (!SAFE_TRANSFORM.test(attr.value)) continue;
+      el.setAttribute(attr.name, attr.value);
+      continue;
+    }
+    if (PAINT_OR_REF_ATTRS.has(name)) {
+      const checked = isSafePaintOrRefValue(name, attr.value, definedIds, scopePrefix);
+      if (!checked.safe) continue;
+      el.setAttribute(name, checked.value);
+      continue;
+    }
+    const compact = stripControlCharsAndWhitespace(attr.value).toLowerCase();
+    if (compact.includes("url(") || compact.includes("http://") || compact.includes("https://") || compact.includes("data:") || compact.includes("javascript:") || compact.includes("vbscript:")) {
       continue;
     }
     el.setAttribute(attr.name, attr.value);
   }
-  for (const child of Array.from(node.childNodes)) {
-    const safeChild = cloneSafeSvgNode(child, doc);
+  for (const child of Array.from(srcEl.childNodes)) {
+    const safeChild = cloneSafeSvgNode(child, doc, definedIds, scopePrefix);
     if (safeChild) el.appendChild(safeChild);
   }
   return el;
@@ -306,16 +525,22 @@ function parseSafeSvgElement(raw, doc) {
   const safe = sanitizeSvgMarkup(raw);
   if (!safe) return null;
   const wrapped = safe.toLowerCase().startsWith("<svg") ? safe : `<svg xmlns="${SVG_NS}">${safe}</svg>`;
-  const parser = new DOMParser();
+  const ParserCtor = doc.defaultView?.DOMParser ?? DOMParser;
+  const parser = new ParserCtor();
   const parsed = parser.parseFromString(wrapped, "image/svg+xml");
   if (parsed.querySelector("parsererror")) return null;
   const root = parsed.documentElement;
-  if (!root || root.tagName.toLowerCase() !== "svg") return null;
-  const cloned = cloneSafeSvgNode(root, doc);
-  return cloned instanceof SVGSVGElement ? cloned : null;
+  if (!root || (root.tagName || "").toLowerCase() !== "svg") return null;
+  const definedIds = /* @__PURE__ */ new Set();
+  collectDefinedIds(root, definedIds);
+  const scopePrefix = `pmcq_s${++svgIdScopeCounter}_`;
+  const cloned = cloneSafeSvgNode(root, doc, definedIds, scopePrefix);
+  if (!cloned || cloned.nodeType !== 1) return null;
+  const tag = cloned.tagName.toLowerCase();
+  return tag === "svg" ? cloned : null;
 }
 function renderShapeInto(container, shape, overrides = {}) {
-  const doc = activeDocument;
+  const doc = container.ownerDocument ?? activeDocument;
   container.replaceChildren();
   const color = overrides.color ?? shape.color ?? "#22c55e";
   const strokeWidth = overrides.strokeWidth ?? shape.strokeWidth ?? 3;
@@ -412,6 +637,1224 @@ function hitTestStroke(stroke, nx, ny, threshold = 0.015) {
   return false;
 }
 
+// src/storage.ts
+var import_obsidian2 = require("obsidian");
+var SUPPORTED_SCHEMA_VERSION = 1;
+var EXPORT_START_MARKER = "<!-- pdf-mcq-annotator:start -->";
+var EXPORT_END_MARKER = "<!-- pdf-mcq-annotator:end -->";
+var INVALID_FOLDER_CHARS = /[<>:"|?*]/;
+var WINDOWS_DRIVE_PREFIX = /^[a-zA-Z]:/;
+var DEBOUNCE_MS = 350;
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function isFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+function hasValidPoints(value) {
+  if (!Array.isArray(value)) return false;
+  for (const pt of value) {
+    if (!Array.isArray(pt) || pt.length < 2) return false;
+    if (!isFiniteNumber(pt[0]) || !isFiniteNumber(pt[1])) return false;
+  }
+  return true;
+}
+function validateStampItem(item, pageKey, idx) {
+  if (!isPlainObject(item)) return `Page ${pageKey} stamp[${idx}] must be an object.`;
+  if (typeof item.id !== "string" || !item.id) return `Page ${pageKey} stamp[${idx}] missing id.`;
+  if (typeof item.shapeId !== "string" || !item.shapeId) {
+    return `Page ${pageKey} stamp[${idx}] missing shapeId.`;
+  }
+  if (!isFiniteNumber(item.x) || !isFiniteNumber(item.y)) {
+    return `Page ${pageKey} stamp[${idx}] has invalid coordinates.`;
+  }
+  if (item.size !== void 0 && !isFiniteNumber(item.size)) {
+    return `Page ${pageKey} stamp[${idx}] has invalid size.`;
+  }
+  if (item.color !== void 0 && typeof item.color !== "string") {
+    return `Page ${pageKey} stamp[${idx}] has invalid color.`;
+  }
+  return null;
+}
+function validateTextItem(item, pageKey, idx) {
+  if (!isPlainObject(item)) return `Page ${pageKey} text[${idx}] must be an object.`;
+  if (typeof item.id !== "string" || !item.id) return `Page ${pageKey} text[${idx}] missing id.`;
+  if (!isFiniteNumber(item.x) || !isFiniteNumber(item.y)) {
+    return `Page ${pageKey} text[${idx}] has invalid coordinates.`;
+  }
+  if (item.width !== void 0 && !isFiniteNumber(item.width)) {
+    return `Page ${pageKey} text[${idx}] has invalid width.`;
+  }
+  if (item.text !== void 0 && typeof item.text !== "string") {
+    return `Page ${pageKey} text[${idx}] has invalid text value.`;
+  }
+  return null;
+}
+function validateStrokeItem(item, pageKey, idx) {
+  if (!isPlainObject(item)) return `Page ${pageKey} stroke[${idx}] must be an object.`;
+  if (typeof item.id !== "string" || !item.id) return `Page ${pageKey} stroke[${idx}] missing id.`;
+  if (item.tool !== "pen" && item.tool !== "highlighter") {
+    return `Page ${pageKey} stroke[${idx}] has unsupported tool.`;
+  }
+  if (!hasValidPoints(item.points)) {
+    return `Page ${pageKey} stroke[${idx}] has invalid points.`;
+  }
+  if (item.width !== void 0 && !isFiniteNumber(item.width)) {
+    return `Page ${pageKey} stroke[${idx}] has invalid width.`;
+  }
+  if (item.opacity !== void 0 && !isFiniteNumber(item.opacity)) {
+    return `Page ${pageKey} stroke[${idx}] has invalid opacity.`;
+  }
+  return null;
+}
+function validateAnnotationDoc(value) {
+  if (!isPlainObject(value)) {
+    return { ok: false, reason: "Sidecar root must be a JSON object." };
+  }
+  if (value.version !== SUPPORTED_SCHEMA_VERSION) {
+    return {
+      ok: false,
+      reason: `Unsupported annotation schema version: ${String(value.version)}.`
+    };
+  }
+  if (!isPlainObject(value.pages)) {
+    return { ok: false, reason: "Sidecar 'pages' field must be an object." };
+  }
+  for (const [pageKey, pageVal] of Object.entries(value.pages)) {
+    if (!isPlainObject(pageVal)) {
+      return { ok: false, reason: `Page '${pageKey}' must be an object.` };
+    }
+    if (pageVal.stamps !== void 0) {
+      if (!Array.isArray(pageVal.stamps)) {
+        return { ok: false, reason: `Page '${pageKey}' stamps must be an array.` };
+      }
+      for (let i = 0; i < pageVal.stamps.length; i++) {
+        const err = validateStampItem(pageVal.stamps[i], pageKey, i);
+        if (err) return { ok: false, reason: err };
+      }
+    } else {
+      pageVal.stamps = [];
+    }
+    if (pageVal.texts !== void 0) {
+      if (!Array.isArray(pageVal.texts)) {
+        return { ok: false, reason: `Page '${pageKey}' texts must be an array.` };
+      }
+      for (let i = 0; i < pageVal.texts.length; i++) {
+        const err = validateTextItem(pageVal.texts[i], pageKey, i);
+        if (err) return { ok: false, reason: err };
+      }
+    } else {
+      pageVal.texts = [];
+    }
+    if (pageVal.strokes !== void 0) {
+      if (!Array.isArray(pageVal.strokes)) {
+        return { ok: false, reason: `Page '${pageKey}' strokes must be an array.` };
+      }
+      for (let i = 0; i < pageVal.strokes.length; i++) {
+        const err = validateStrokeItem(pageVal.strokes[i], pageKey, i);
+        if (err) return { ok: false, reason: err };
+      }
+    } else {
+      pageVal.strokes = [];
+    }
+  }
+  const normalizedDoc = value;
+  if (typeof normalizedDoc.pdfPath !== "string") {
+    normalizedDoc.pdfPath = "";
+  }
+  if (typeof normalizedDoc.updatedAt !== "string") {
+    normalizedDoc.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  }
+  return { ok: true, doc: normalizedDoc };
+}
+function fnv1aHash(str) {
+  let hash = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+function createEmptyAnnotationDoc(pdfPath) {
+  return {
+    version: SUPPORTED_SCHEMA_VERSION,
+    pdfPath: (0, import_obsidian2.normalizePath)(pdfPath),
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    pages: {}
+  };
+}
+function makeTimestampSuffix() {
+  return (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+}
+function validateStorageFolder(raw, configDir) {
+  const trimmed = (raw || "").trim().replace(/\\/g, "/");
+  if (!trimmed) {
+    return { ok: false, normalized: "", error: "Folder path cannot be empty." };
+  }
+  if (WINDOWS_DRIVE_PREFIX.test(trimmed)) {
+    return { ok: false, normalized: "", error: "Folder path must be relative to the vault." };
+  }
+  if (INVALID_FOLDER_CHARS.test(trimmed)) {
+    return { ok: false, normalized: "", error: "Folder path contains invalid characters." };
+  }
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed.charCodeAt(i) < 32) {
+      return { ok: false, normalized: "", error: "Folder path contains control characters." };
+    }
+  }
+  const stripped = trimmed.replace(/^\/+|\/+$/g, "");
+  if (!stripped) {
+    return { ok: false, normalized: "", error: "Folder path cannot be the vault root." };
+  }
+  const segments = stripped.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") {
+      return { ok: false, normalized: "", error: "Folder path cannot contain '.' or '..' segments." };
+    }
+  }
+  const normalized = (0, import_obsidian2.normalizePath)(stripped);
+  const normalizedConfigDir = configDir ? (0, import_obsidian2.normalizePath)(configDir).toLowerCase() : "";
+  if (normalizedConfigDir && (normalized.toLowerCase() === normalizedConfigDir || normalized.toLowerCase().startsWith(`${normalizedConfigDir}/`))) {
+    return {
+      ok: false,
+      normalized: "",
+      error: `Sidecar folder cannot be inside ${configDir}.`
+    };
+  }
+  return { ok: true, normalized };
+}
+function wrapGeneratedMarkdownSection(body) {
+  return `${EXPORT_START_MARKER}
+${body.trimEnd()}
+${EXPORT_END_MARKER}`;
+}
+function hasExportMarkers(content) {
+  const startIdx = content.indexOf(EXPORT_START_MARKER);
+  const endIdx = content.indexOf(EXPORT_END_MARKER);
+  return startIdx !== -1 && endIdx !== -1 && endIdx > startIdx;
+}
+function replaceMarkedExportSection(existingContent, generatedBody) {
+  const wrapped = wrapGeneratedMarkdownSection(generatedBody);
+  const startIdx = existingContent.indexOf(EXPORT_START_MARKER);
+  const endIdx = existingContent.indexOf(EXPORT_END_MARKER);
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    const before = existingContent.slice(0, startIdx);
+    const after = existingContent.slice(endIdx + EXPORT_END_MARKER.length);
+    return `${before}${wrapped}${after}`;
+  }
+  const trimmed = existingContent.trimEnd();
+  if (!trimmed) return `${wrapped}
+`;
+  return `${trimmed}
+
+${wrapped}
+`;
+}
+function formatBackupPath(sidecarPath, label) {
+  const stamp = makeTimestampSuffix();
+  if (sidecarPath.toLowerCase().endsWith(".json")) {
+    return (0, import_obsidian2.normalizePath)(`${sidecarPath.slice(0, -5)}.${label}-${stamp}.json`);
+  }
+  return (0, import_obsidian2.normalizePath)(`${sidecarPath}.${label}-${stamp}`);
+}
+var AnnotationStorage = class {
+  constructor(app, getSettings) {
+    this.records = /* @__PURE__ */ new Map();
+    this.loadPromises = /* @__PURE__ */ new Map();
+    this.queues = /* @__PURE__ */ new Map();
+    this.listeners = /* @__PURE__ */ new Set();
+    this.app = app;
+    this.getSettings = getSettings;
+  }
+  onStateChange(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  emit(event) {
+    for (const listener of this.listeners) {
+      listener(event);
+    }
+  }
+  normalizePdfPath(pdfPath) {
+    return (0, import_obsidian2.normalizePath)(pdfPath);
+  }
+  enqueue(pdfPath, task) {
+    const key = this.normalizePdfPath(pdfPath);
+    const prev = this.queues.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => void 0).then(task);
+    const tail = run.then(
+      () => void 0,
+      () => void 0
+    );
+    this.queues.set(key, tail);
+    void tail.finally(() => {
+      if (this.queues.get(key) === tail) {
+        this.queues.delete(key);
+      }
+    });
+    return run;
+  }
+  enqueuePair(pathA, pathB, task) {
+    const keyA = this.normalizePdfPath(pathA);
+    const keyB = this.normalizePdfPath(pathB);
+    if (keyA === keyB) return this.enqueue(keyA, task);
+    const [first, second] = keyA < keyB ? [keyA, keyB] : [keyB, keyA];
+    return this.enqueue(first, () => this.enqueue(second, task));
+  }
+  clearTimer(record) {
+    if (record.timer !== null) {
+      window.clearTimeout(record.timer);
+      record.timer = null;
+    }
+  }
+  getStorageFolder() {
+    const validation = validateStorageFolder(
+      this.getSettings().storageFolder,
+      this.app.vault.configDir
+    );
+    return validation.ok ? validation.normalized : ".pdf-mcq-annotations";
+  }
+  getSidecarPath(pdfPath, folderOverride) {
+    const normalizedPdf = this.normalizePdfPath(pdfPath);
+    const folder = folderOverride ? (0, import_obsidian2.normalizePath)(folderOverride) : this.getStorageFolder();
+    const baseName = normalizedPdf.replace(/\.pdf$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "_").slice(-64);
+    const hash = fnv1aHash(normalizedPdf);
+    return (0, import_obsidian2.normalizePath)(`${folder}/${baseName}__${hash}.json`);
+  }
+  getStatus(pdfPath) {
+    return this.records.get(this.normalizePdfPath(pdfPath))?.status ?? "saved";
+  }
+  getLastError(pdfPath) {
+    return this.records.get(this.normalizePdfPath(pdfPath))?.lastError;
+  }
+  getConflict(pdfPath) {
+    return this.records.get(this.normalizePdfPath(pdfPath))?.conflict ?? null;
+  }
+  isCorrupt(pdfPath) {
+    return this.records.get(this.normalizePdfPath(pdfPath))?.corrupt ?? false;
+  }
+  isDirty(pdfPath) {
+    const rec = this.records.get(this.normalizePdfPath(pdfPath));
+    return rec ? rec.revision > rec.savedRevision : false;
+  }
+  async ensureFolderExists(folderOverride) {
+    const folder = folderOverride ? (0, import_obsidian2.normalizePath)(folderOverride) : this.getStorageFolder();
+    const adapter = this.app.vault.adapter;
+    if (await adapter.exists(folder)) return;
+    const parts = folder.split("/").filter(Boolean);
+    let current = "";
+    for (const part of parts) {
+      current = (0, import_obsidian2.normalizePath)(current ? `${current}/${part}` : part);
+      if (!await adapter.exists(current)) {
+        await adapter.mkdir(current);
+      }
+    }
+  }
+  /**
+   * Deduplicated load: concurrent callers share the same in-flight promise and
+   * receive the exact same AnnotationDoc instance. Never discards corrupt files.
+   */
+  async load(pdfPath) {
+    const key = this.normalizePdfPath(pdfPath);
+    const existing = this.records.get(key);
+    if (existing) {
+      if (!this.isDirty(key) && !existing.inFlightSave && !existing.conflict) {
+        await this.checkForExternalChange(key);
+      }
+      return existing.doc;
+    }
+    const inFlight = this.loadPromises.get(key);
+    if (inFlight) return inFlight;
+    const promise = this.enqueue(key, async () => {
+      const again = this.records.get(key);
+      if (again) return again.doc;
+      const sidecarPath = this.getSidecarPath(key);
+      const adapter = this.app.vault.adapter;
+      try {
+        if (await adapter.exists(sidecarPath)) {
+          const raw = await adapter.read(sidecarPath);
+          let parsed;
+          try {
+            parsed = JSON.parse(raw);
+          } catch (parseErr) {
+            const reason = parseErr instanceof Error ? `Invalid JSON: ${parseErr.message}` : "Invalid JSON.";
+            return this.registerCorruptRecord(key, raw, reason);
+          }
+          const validation = validateAnnotationDoc(parsed);
+          if (!validation.ok || !validation.doc) {
+            return this.registerCorruptRecord(
+              key,
+              raw,
+              validation.reason ?? "Invalid annotation schema."
+            );
+          }
+          validation.doc.pdfPath = key;
+          const record2 = {
+            pdfPath: key,
+            doc: validation.doc,
+            revision: 0,
+            savedRevision: 0,
+            lastDiskRaw: raw,
+            status: "saved",
+            corrupt: false,
+            corruptRaw: null,
+            conflict: null,
+            timer: null,
+            inFlightSave: false,
+            needsResaveAfterInFlight: false
+          };
+          this.records.set(key, record2);
+          this.emit({ pdfPath: key, status: "saved" });
+          return record2.doc;
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error("[PDF MCQ Annotator] Failed to read sidecar:", sidecarPath, err);
+        return this.registerCorruptRecord(
+          key,
+          null,
+          `Failed to read sidecar file: ${message}`
+        );
+      }
+      const empty = createEmptyAnnotationDoc(key);
+      const record = {
+        pdfPath: key,
+        doc: empty,
+        revision: 0,
+        savedRevision: 0,
+        lastDiskRaw: null,
+        status: "saved",
+        corrupt: false,
+        corruptRaw: null,
+        conflict: null,
+        timer: null,
+        inFlightSave: false,
+        needsResaveAfterInFlight: false
+      };
+      this.records.set(key, record);
+      this.emit({ pdfPath: key, status: "saved" });
+      return empty;
+    });
+    this.loadPromises.set(key, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.loadPromises.get(key) === promise) {
+        this.loadPromises.delete(key);
+      }
+    }
+  }
+  registerCorruptRecord(key, raw, reason) {
+    const empty = createEmptyAnnotationDoc(key);
+    const record = {
+      pdfPath: key,
+      doc: empty,
+      revision: 0,
+      savedRevision: 0,
+      lastDiskRaw: raw,
+      status: "corrupt",
+      lastError: reason,
+      corrupt: true,
+      corruptRaw: raw,
+      conflict: null,
+      timer: null,
+      inFlightSave: false,
+      needsResaveAfterInFlight: false
+    };
+    this.records.set(key, record);
+    this.emit({ pdfPath: key, status: "corrupt", error: reason });
+    return empty;
+  }
+  /**
+   * Checks disk for external changes (e.g., cross-device sync).
+   * - Clean record: reloads silently and emits `reloaded: true`.
+   * - Dirty record: marks `conflict` and preserves both versions.
+   */
+  async checkForExternalChange(pdfPath) {
+    const key = this.normalizePdfPath(pdfPath);
+    return this.enqueue(key, async () => {
+      const record = this.records.get(key);
+      if (!record || record.inFlightSave) return "unchanged";
+      const sidecarPath = this.getSidecarPath(key);
+      const adapter = this.app.vault.adapter;
+      let exists;
+      try {
+        exists = await adapter.exists(sidecarPath);
+      } catch {
+        return "unchanged";
+      }
+      const diskRaw = exists ? await adapter.read(sidecarPath) : null;
+      if (diskRaw === record.lastDiskRaw) {
+        return "unchanged";
+      }
+      const dirty = record.revision > record.savedRevision;
+      if (dirty) {
+        const conflict = this.buildConflictInfo(sidecarPath, diskRaw ?? "");
+        record.conflict = conflict;
+        record.status = "conflict";
+        record.lastError = "Annotation file changed externally while you have unsaved edits.";
+        this.emit({
+          pdfPath: key,
+          status: "conflict",
+          error: record.lastError,
+          conflict
+        });
+        return "conflict";
+      }
+      if (diskRaw === null) {
+        record.doc = createEmptyAnnotationDoc(key);
+        record.lastDiskRaw = null;
+        record.corrupt = false;
+        record.corruptRaw = null;
+        record.conflict = null;
+        record.status = "saved";
+        record.lastError = void 0;
+        this.emit({ pdfPath: key, status: "saved", reloaded: true });
+        return "reloaded";
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(diskRaw);
+      } catch (err) {
+        const reason = err instanceof Error ? `Invalid JSON: ${err.message}` : "Invalid JSON.";
+        record.corrupt = true;
+        record.corruptRaw = diskRaw;
+        record.lastDiskRaw = diskRaw;
+        record.status = "corrupt";
+        record.lastError = reason;
+        this.emit({ pdfPath: key, status: "corrupt", error: reason });
+        return "conflict";
+      }
+      const validation = validateAnnotationDoc(parsed);
+      if (!validation.ok || !validation.doc) {
+        record.corrupt = true;
+        record.corruptRaw = diskRaw;
+        record.lastDiskRaw = diskRaw;
+        record.status = "corrupt";
+        record.lastError = validation.reason ?? "Invalid annotation schema.";
+        this.emit({ pdfPath: key, status: "corrupt", error: record.lastError });
+        return "conflict";
+      }
+      validation.doc.pdfPath = key;
+      record.doc = validation.doc;
+      record.lastDiskRaw = diskRaw;
+      record.corrupt = false;
+      record.corruptRaw = null;
+      record.conflict = null;
+      record.status = "saved";
+      record.lastError = void 0;
+      this.emit({ pdfPath: key, status: "saved", reloaded: true });
+      return "reloaded";
+    });
+  }
+  buildConflictInfo(sidecarPath, diskRaw) {
+    if (!diskRaw) {
+      return {
+        sidecarPath,
+        diskRaw: "",
+        diskDoc: null,
+        diskValid: false,
+        diskReason: "External sidecar file was removed.",
+        detectedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+    }
+    try {
+      const parsed = JSON.parse(diskRaw);
+      const validation = validateAnnotationDoc(parsed);
+      return {
+        sidecarPath,
+        diskRaw,
+        diskDoc: validation.ok && validation.doc ? validation.doc : null,
+        diskValid: validation.ok,
+        diskReason: validation.reason,
+        detectedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+    } catch (err) {
+      return {
+        sidecarPath,
+        diskRaw,
+        diskDoc: null,
+        diskValid: false,
+        diskReason: err instanceof Error ? `Invalid JSON: ${err.message}` : "Invalid JSON.",
+        detectedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+    }
+  }
+  markDirty(pdfPath, doc) {
+    const key = this.normalizePdfPath(pdfPath);
+    let record = this.records.get(key);
+    if (!record) {
+      const targetDoc = doc ?? createEmptyAnnotationDoc(key);
+      record = {
+        pdfPath: key,
+        doc: targetDoc,
+        revision: 0,
+        savedRevision: 0,
+        lastDiskRaw: null,
+        status: "saved",
+        corrupt: false,
+        corruptRaw: null,
+        conflict: null,
+        timer: null,
+        inFlightSave: false,
+        needsResaveAfterInFlight: false
+      };
+      this.records.set(key, record);
+    } else if (doc && doc !== record.doc) {
+      record.doc = doc;
+    }
+    if (record.corrupt) {
+      this.emit({
+        pdfPath: key,
+        status: "corrupt",
+        error: record.lastError ?? "Corrupt sidecar is read-only to prevent data loss."
+      });
+      return;
+    }
+    record.revision += 1;
+    if (record.conflict) {
+      record.status = "conflict";
+      this.emit({
+        pdfPath: key,
+        status: "conflict",
+        error: record.lastError,
+        conflict: record.conflict
+      });
+      return;
+    }
+    record.status = "dirty";
+    record.lastError = void 0;
+    this.emit({ pdfPath: key, status: "dirty" });
+  }
+  scheduleSave(pdfPath, doc, onResult) {
+    const key = this.normalizePdfPath(pdfPath);
+    this.markDirty(key, doc);
+    const record = this.records.get(key);
+    if (!record) return;
+    if (record.corrupt || record.conflict) {
+      onResult?.(record.status, record.lastError);
+      return;
+    }
+    this.clearTimer(record);
+    record.timer = window.setTimeout(() => {
+      record.timer = null;
+      void this.saveNow(key, record.doc).then(() => {
+        onResult?.(record.status, record.lastError);
+      });
+    }, DEBOUNCE_MS);
+  }
+  /**
+   * Serialized save. Never writes clean documents, corrupt documents, or unresolved conflicts.
+   */
+  async saveNow(pdfPath, doc) {
+    const key = this.normalizePdfPath(pdfPath);
+    const recEarly = this.records.get(key);
+    if (recEarly) {
+      this.clearTimer(recEarly);
+      if (doc && doc !== recEarly.doc) {
+        recEarly.doc = doc;
+        if (recEarly.revision <= recEarly.savedRevision) {
+          recEarly.revision += 1;
+        }
+      }
+      if (recEarly.revision <= recEarly.savedRevision && !recEarly.corrupt && !recEarly.conflict) {
+        return true;
+      }
+      if (recEarly.corrupt || recEarly.conflict) {
+        return false;
+      }
+    } else if (!doc) {
+      return true;
+    }
+    return this.enqueue(key, async () => {
+      const record = this.records.get(key);
+      if (!record) return true;
+      this.clearTimer(record);
+      if (record.corrupt || record.conflict) {
+        return false;
+      }
+      if (record.revision <= record.savedRevision) {
+        return true;
+      }
+      const targetRevision = record.revision;
+      record.inFlightSave = true;
+      record.status = "saving";
+      this.emit({ pdfPath: key, status: "saving" });
+      const sidecarPath = this.getSidecarPath(key);
+      const adapter = this.app.vault.adapter;
+      try {
+        const exists = await adapter.exists(sidecarPath);
+        const currentDiskRaw = exists ? await adapter.read(sidecarPath) : null;
+        if (currentDiskRaw !== record.lastDiskRaw) {
+          const conflict = this.buildConflictInfo(sidecarPath, currentDiskRaw ?? "");
+          record.conflict = conflict;
+          record.status = "conflict";
+          record.lastError = "Annotation file changed on disk since it was loaded.";
+          this.emit({
+            pdfPath: key,
+            status: "conflict",
+            error: record.lastError,
+            conflict
+          });
+          return false;
+        }
+        record.doc.pdfPath = key;
+        record.doc.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        const serialized = JSON.stringify(record.doc, null, 2);
+        await this.ensureFolderExists();
+        await adapter.write(sidecarPath, serialized);
+        record.lastDiskRaw = serialized;
+        record.savedRevision = Math.max(record.savedRevision, targetRevision);
+        if (record.revision > record.savedRevision) {
+          record.status = "dirty";
+        } else {
+          record.status = "saved";
+          record.lastError = void 0;
+        }
+        this.emit({ pdfPath: key, status: record.status });
+        return true;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        record.status = "error";
+        record.lastError = `Failed to save annotations: ${message}`;
+        console.error("[PDF MCQ Annotator] Save failed:", sidecarPath, err);
+        this.emit({ pdfPath: key, status: "error", error: record.lastError });
+        return false;
+      } finally {
+        record.inFlightSave = false;
+      }
+    });
+  }
+  async retrySave(pdfPath) {
+    const key = this.normalizePdfPath(pdfPath);
+    const record = this.records.get(key);
+    if (!record || record.corrupt || record.conflict) return false;
+    if (record.revision <= record.savedRevision) {
+      record.revision += 1;
+    }
+    return this.saveNow(key, record.doc);
+  }
+  async flushAll() {
+    const keys = Array.from(this.records.keys());
+    for (const key of keys) {
+      const record = this.records.get(key);
+      if (!record) continue;
+      if (record.timer !== null || record.revision > record.savedRevision) {
+        await this.saveNow(key, record.doc);
+      }
+    }
+    const activeQueues = Array.from(this.queues.values());
+    if (activeQueues.length > 0) {
+      await Promise.allSettled(activeQueues);
+    }
+  }
+  /**
+   * Resolves a sync conflict without silently discarding either copy.
+   */
+  async resolveConflict(pdfPath, resolution) {
+    const key = this.normalizePdfPath(pdfPath);
+    return this.enqueue(key, async () => {
+      const record = this.records.get(key);
+      if (!record || !record.conflict) {
+        return { ok: true };
+      }
+      const conflict = record.conflict;
+      const adapter = this.app.vault.adapter;
+      const sidecarPath = this.getSidecarPath(key);
+      try {
+        await this.ensureFolderExists();
+        if (resolution === "use-disk") {
+          if (!conflict.diskDoc) {
+            return {
+              ok: false,
+              error: conflict.diskReason ?? "External version is not a valid annotation file."
+            };
+          }
+          const backupPath2 = formatBackupPath(sidecarPath, "local-backup");
+          await adapter.write(backupPath2, JSON.stringify(record.doc, null, 2));
+          conflict.diskDoc.pdfPath = key;
+          record.doc = conflict.diskDoc;
+          record.lastDiskRaw = conflict.diskRaw;
+          record.savedRevision = record.revision;
+          record.conflict = null;
+          record.corrupt = false;
+          record.corruptRaw = null;
+          record.status = "saved";
+          record.lastError = void 0;
+          this.emit({ pdfPath: key, status: "saved", reloaded: true });
+          return { ok: true, backupPath: backupPath2 };
+        }
+        if (resolution === "keep-both") {
+          const backupPath2 = formatBackupPath(sidecarPath, "local-conflict");
+          await adapter.write(backupPath2, JSON.stringify(record.doc, null, 2));
+          if (conflict.diskDoc) {
+            conflict.diskDoc.pdfPath = key;
+            record.doc = conflict.diskDoc;
+            record.lastDiskRaw = conflict.diskRaw;
+            record.savedRevision = record.revision;
+            record.conflict = null;
+            record.corrupt = false;
+            record.corruptRaw = null;
+            record.status = "saved";
+            record.lastError = void 0;
+            this.emit({ pdfPath: key, status: "saved", reloaded: true });
+            return { ok: true, backupPath: backupPath2 };
+          }
+          if (conflict.diskRaw) {
+            const diskBackup = formatBackupPath(sidecarPath, "external-backup");
+            await adapter.write(diskBackup, conflict.diskRaw);
+          }
+          record.doc.pdfPath = key;
+          record.doc.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          const serialized2 = JSON.stringify(record.doc, null, 2);
+          await adapter.write(sidecarPath, serialized2);
+          record.lastDiskRaw = serialized2;
+          record.savedRevision = record.revision;
+          record.conflict = null;
+          record.status = "saved";
+          record.lastError = void 0;
+          this.emit({ pdfPath: key, status: "saved" });
+          return { ok: true, backupPath: backupPath2 };
+        }
+        let backupPath;
+        if (conflict.diskRaw) {
+          backupPath = formatBackupPath(sidecarPath, "external-backup");
+          await adapter.write(backupPath, conflict.diskRaw);
+        }
+        record.doc.pdfPath = key;
+        record.doc.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        const serialized = JSON.stringify(record.doc, null, 2);
+        await adapter.write(sidecarPath, serialized);
+        record.lastDiskRaw = serialized;
+        record.savedRevision = record.revision;
+        record.conflict = null;
+        record.corrupt = false;
+        record.corruptRaw = null;
+        record.status = "saved";
+        record.lastError = void 0;
+        this.emit({ pdfPath: key, status: "saved" });
+        return { ok: true, backupPath };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        record.lastError = `Conflict resolution failed: ${message}`;
+        return { ok: false, error: record.lastError };
+      }
+    });
+  }
+  /**
+   * Preserves original corrupt bytes in a timestamped backup before resetting to empty.
+   */
+  async backupAndResetCorrupt(pdfPath) {
+    const key = this.normalizePdfPath(pdfPath);
+    return this.enqueue(key, async () => {
+      const record = this.records.get(key);
+      if (!record || !record.corrupt) return { ok: true };
+      const sidecarPath = this.getSidecarPath(key);
+      const adapter = this.app.vault.adapter;
+      try {
+        let backupPath;
+        const diskExists = await adapter.exists(sidecarPath);
+        if (diskExists) {
+          const raw = record.corruptRaw ?? await adapter.read(sidecarPath);
+          backupPath = formatBackupPath(sidecarPath, "corrupt");
+          await this.ensureFolderExists();
+          await adapter.write(backupPath, raw);
+          await adapter.remove(sidecarPath);
+        }
+        record.doc = createEmptyAnnotationDoc(key);
+        record.lastDiskRaw = null;
+        record.corrupt = false;
+        record.corruptRaw = null;
+        record.conflict = null;
+        record.savedRevision = record.revision;
+        record.status = "saved";
+        record.lastError = void 0;
+        this.emit({ pdfPath: key, status: "saved", reloaded: true });
+        return { ok: true, backupPath };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { ok: false, error: message };
+      }
+    });
+  }
+  /**
+   * Serialized, race-free PDF rename/move migration.
+   * - Cancels pending old-path timers first and acquires both queues in sorted order.
+   * - Preserves latest unsaved in-memory edits instead of overwriting with stale disk data.
+   * - Never deletes oldSidecar until destination write succeeds and verifies.
+   * - Handles destination conflicts without silently overwriting either copy.
+   */
+  async handlePdfRename(oldPath, newPath) {
+    const oldKey = this.normalizePdfPath(oldPath);
+    const newKey = this.normalizePdfPath(newPath);
+    if (oldKey === newKey) {
+      return { ok: true, migrated: false, conflict: false };
+    }
+    return this.enqueuePair(oldKey, newKey, async () => {
+      const adapter = this.app.vault.adapter;
+      const oldSidecar = this.getSidecarPath(oldKey);
+      const newSidecar = this.getSidecarPath(newKey);
+      const oldRecord = this.records.get(oldKey);
+      if (oldRecord) {
+        this.clearTimer(oldRecord);
+      }
+      try {
+        const oldDiskExists = await adapter.exists(oldSidecar);
+        const newDiskExists = oldSidecar !== newSidecar ? await adapter.exists(newSidecar) : false;
+        let payloadToWrite = null;
+        let isRawCorruptCopy = false;
+        if (oldRecord) {
+          if (oldRecord.corrupt) {
+            if (oldDiskExists) {
+              payloadToWrite = oldRecord.corruptRaw ?? await adapter.read(oldSidecar);
+              isRawCorruptCopy = true;
+            }
+          } else if (oldRecord.revision > oldRecord.savedRevision) {
+            oldRecord.doc.pdfPath = newKey;
+            oldRecord.doc.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+            payloadToWrite = JSON.stringify(oldRecord.doc, null, 2);
+          } else if (oldDiskExists) {
+            const oldDiskRaw = await adapter.read(oldSidecar);
+            if (oldDiskRaw !== oldRecord.lastDiskRaw) {
+              payloadToWrite = oldDiskRaw;
+              try {
+                const parsed = JSON.parse(oldDiskRaw);
+                const v = validateAnnotationDoc(parsed);
+                if (v.ok && v.doc) {
+                  v.doc.pdfPath = newKey;
+                  v.doc.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+                  oldRecord.doc = v.doc;
+                  payloadToWrite = JSON.stringify(v.doc, null, 2);
+                } else {
+                  isRawCorruptCopy = true;
+                  oldRecord.corrupt = true;
+                }
+              } catch {
+                isRawCorruptCopy = true;
+                oldRecord.corrupt = true;
+              }
+            } else {
+              oldRecord.doc.pdfPath = newKey;
+              oldRecord.doc.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+              payloadToWrite = JSON.stringify(oldRecord.doc, null, 2);
+            }
+          }
+        } else if (oldDiskExists) {
+          const raw = await adapter.read(oldSidecar);
+          try {
+            const parsed = JSON.parse(raw);
+            const validation = validateAnnotationDoc(parsed);
+            if (validation.ok && validation.doc) {
+              validation.doc.pdfPath = newKey;
+              validation.doc.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+              payloadToWrite = JSON.stringify(validation.doc, null, 2);
+            } else {
+              payloadToWrite = raw;
+              isRawCorruptCopy = true;
+            }
+          } catch {
+            payloadToWrite = raw;
+            isRawCorruptCopy = true;
+          }
+        }
+        if (newDiskExists && payloadToWrite !== null) {
+          const existingDestRaw = await adapter.read(newSidecar);
+          if (existingDestRaw !== payloadToWrite) {
+            await this.ensureFolderExists();
+            const backupPath = formatBackupPath(newSidecar, "migrated-conflict");
+            await adapter.write(backupPath, payloadToWrite);
+            if (oldRecord) {
+              const conflict = this.buildConflictInfo(newSidecar, existingDestRaw);
+              this.records.delete(oldKey);
+              oldRecord.pdfPath = newKey;
+              oldRecord.doc.pdfPath = newKey;
+              oldRecord.conflict = conflict;
+              oldRecord.status = "conflict";
+              oldRecord.lastError = `Destination already had annotations; incoming copy backed up to ${backupPath}.`;
+              this.records.set(newKey, oldRecord);
+              this.emit({
+                pdfPath: newKey,
+                status: "conflict",
+                error: oldRecord.lastError,
+                conflict
+              });
+            }
+            return {
+              ok: false,
+              migrated: false,
+              conflict: true,
+              backupPath,
+              error: `Destination sidecar already exists; preserved both copies (backup: ${backupPath}).`
+            };
+          }
+        }
+        if (payloadToWrite !== null && oldSidecar !== newSidecar) {
+          await this.ensureFolderExists();
+          await adapter.write(newSidecar, payloadToWrite);
+          const verified = await adapter.exists(newSidecar);
+          if (!verified) {
+            throw new Error(`Destination sidecar verification failed: ${newSidecar}`);
+          }
+          if (oldDiskExists) {
+            await adapter.remove(oldSidecar);
+          }
+        }
+        if (oldRecord) {
+          this.records.delete(oldKey);
+          oldRecord.pdfPath = newKey;
+          oldRecord.doc.pdfPath = newKey;
+          if (payloadToWrite !== null && !isRawCorruptCopy) {
+            oldRecord.lastDiskRaw = payloadToWrite;
+            oldRecord.savedRevision = oldRecord.revision;
+            oldRecord.status = "saved";
+            oldRecord.lastError = void 0;
+          } else if (isRawCorruptCopy) {
+            oldRecord.lastDiskRaw = payloadToWrite;
+            oldRecord.corruptRaw = payloadToWrite;
+          }
+          this.records.set(newKey, oldRecord);
+          this.emit({ pdfPath: newKey, status: oldRecord.status, reloaded: true });
+        }
+        return { ok: true, migrated: payloadToWrite !== null, conflict: false };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error("[PDF MCQ Annotator] Failed to migrate sidecar on rename:", err);
+        if (oldRecord) {
+          oldRecord.status = "error";
+          oldRecord.lastError = `Rename migration failed: ${message}`;
+          this.emit({ pdfPath: oldKey, status: "error", error: oldRecord.lastError });
+        }
+        return { ok: false, migrated: false, conflict: false, error: message };
+      }
+    });
+  }
+  /**
+   * Explicitly validates and migrates all sidecars from the current folder to newFolder.
+   * Uses two-phase copy + verify + rollback on failure, and refuses silent overwrites on collision.
+   */
+  async migrateStorageFolder(rawNewFolder) {
+    const fromFolder = this.getStorageFolder();
+    const validation = validateStorageFolder(rawNewFolder, this.app.vault.configDir);
+    if (!validation.ok) {
+      return {
+        ok: false,
+        fromFolder,
+        toFolder: rawNewFolder,
+        moved: 0,
+        conflicts: [],
+        rolledBack: false,
+        error: validation.error
+      };
+    }
+    const toFolder = validation.normalized;
+    if (toFolder === fromFolder) {
+      return {
+        ok: true,
+        fromFolder,
+        toFolder,
+        moved: 0,
+        conflicts: [],
+        rolledBack: false
+      };
+    }
+    await this.flushAll();
+    for (const rec of this.records.values()) {
+      if (rec.conflict) {
+        return {
+          ok: false,
+          fromFolder,
+          toFolder,
+          moved: 0,
+          conflicts: [],
+          rolledBack: false,
+          error: `Resolve sync conflict for "${rec.pdfPath}" before migrating folders.`
+        };
+      }
+      if (rec.revision > rec.savedRevision) {
+        return {
+          ok: false,
+          fromFolder,
+          toFolder,
+          moved: 0,
+          conflicts: [],
+          rolledBack: false,
+          error: `Save failed for "${rec.pdfPath}"; fix it before migrating folders.`
+        };
+      }
+    }
+    const adapter = this.app.vault.adapter;
+    const oldExists = await adapter.exists(fromFolder);
+    if (!oldExists) {
+      return {
+        ok: true,
+        fromFolder,
+        toFolder,
+        moved: 0,
+        conflicts: [],
+        rolledBack: false
+      };
+    }
+    const listed = await adapter.list(fromFolder);
+    const jsonFiles = listed.files.filter((f) => f.toLowerCase().endsWith(".json"));
+    if (jsonFiles.length === 0) {
+      return {
+        ok: true,
+        fromFolder,
+        toFolder,
+        moved: 0,
+        conflicts: [],
+        rolledBack: false
+      };
+    }
+    const plan = [];
+    const conflicts = [];
+    for (const src of jsonFiles) {
+      const fileName = src.split("/").pop();
+      if (!fileName) continue;
+      const dest = (0, import_obsidian2.normalizePath)(`${toFolder}/${fileName}`);
+      const content = await adapter.read(src);
+      const destExists = await adapter.exists(dest);
+      if (destExists) {
+        const destContent = await adapter.read(dest);
+        if (destContent !== content) {
+          conflicts.push(dest);
+          continue;
+        }
+        plan.push({ src, dest, content, alreadyIdentical: true });
+      } else {
+        plan.push({ src, dest, content, alreadyIdentical: false });
+      }
+    }
+    if (conflicts.length > 0) {
+      return {
+        ok: false,
+        fromFolder,
+        toFolder,
+        moved: 0,
+        conflicts,
+        rolledBack: false,
+        error: `Destination folder already contains ${conflicts.length} conflicting file(s). Migration aborted safely.`
+      };
+    }
+    const createdDests = [];
+    try {
+      await this.ensureFolderExists(toFolder);
+      for (const item of plan) {
+        if (item.alreadyIdentical) continue;
+        await adapter.write(item.dest, item.content);
+        createdDests.push(item.dest);
+        const written = await adapter.read(item.dest);
+        if (written !== item.content) {
+          throw new Error(`Verification mismatch for ${item.dest}`);
+        }
+      }
+    } catch (err) {
+      for (const created of createdDests) {
+        try {
+          if (await adapter.exists(created)) {
+            await adapter.remove(created);
+          }
+        } catch {
+        }
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        fromFolder,
+        toFolder,
+        moved: 0,
+        conflicts: [],
+        rolledBack: true,
+        error: `Migration failed and was rolled back: ${message}`
+      };
+    }
+    for (const item of plan) {
+      if (await adapter.exists(item.src)) {
+        await adapter.remove(item.src);
+      }
+    }
+    return {
+      ok: true,
+      fromFolder,
+      toFolder,
+      moved: plan.length,
+      conflicts: [],
+      rolledBack: false
+    };
+  }
+  /**
+   * Builds a Markdown summary of MCQ counts and all mistake text notes with PDF page deep links.
+   */
+  buildMistakeNotesMarkdown(pdfPath, doc, shapes) {
+    const normalizedPdf = this.normalizePdfPath(pdfPath);
+    const fileName = normalizedPdf.split("/").pop() || normalizedPdf;
+    const shapeMap = new Map((shapes || []).map((s) => [s.id, s]));
+    const pageNums = Object.keys(doc.pages || {}).map(Number).filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+    const totals = /* @__PURE__ */ new Map();
+    let totalTexts = 0;
+    for (const p of pageNums) {
+      const page = doc.pages[String(p)];
+      if (!page) continue;
+      for (const st of page.stamps || []) {
+        totals.set(st.shapeId, (totals.get(st.shapeId) ?? 0) + 1);
+      }
+      totalTexts += (page.texts || []).filter((t) => (t.text || "").trim().length > 0).length;
+    }
+    const lines = [];
+    lines.push(`# MCQ Review Notes \u2014 ${fileName}`);
+    lines.push("");
+    lines.push(`- **Source PDF:** [[${normalizedPdf}]]`);
+    lines.push(`- **Updated:** ${(/* @__PURE__ */ new Date()).toLocaleString()}`);
+    const summaryParts = [];
+    for (const [shapeId, count] of totals.entries()) {
+      const shape = shapeMap.get(shapeId);
+      summaryParts.push(`${shape ? shape.name : shapeId}: **${count}**`);
+    }
+    summaryParts.push(`Mistake Notes: **${totalTexts}**`);
+    lines.push(`- **Summary:** ${summaryParts.join(" \xB7 ")}`);
+    lines.push("");
+    let hasNotes = false;
+    for (const p of pageNums) {
+      const page = doc.pages[String(p)];
+      if (!page) continue;
+      const nonEmptyTexts = (page.texts || []).filter((t) => (t.text || "").trim().length > 0);
+      if (nonEmptyTexts.length === 0) continue;
+      hasNotes = true;
+      lines.push(`## Page ${p} \u2014 [[${normalizedPdf}#page=${p}|Jump to Page ${p}]]`);
+      lines.push("");
+      for (const note of nonEmptyTexts) {
+        const cleanText = note.text.trim().replace(/\n/g, "\n  ");
+        lines.push(`- ${cleanText}`);
+      }
+      lines.push("");
+    }
+    if (!hasNotes) {
+      lines.push("_No text mistake notes recorded yet._");
+      lines.push("");
+    }
+    return lines.join("\n");
+  }
+  /**
+   * Finds a collision-safe sibling Markdown export path (e.g., "... (2).md").
+   */
+  getNextAvailableExportPath(baseExportPath) {
+    const normalized = (0, import_obsidian2.normalizePath)(baseExportPath);
+    if (!this.app.vault.getAbstractFileByPath(normalized)) {
+      return normalized;
+    }
+    const stem = normalized.replace(/\.md$/i, "");
+    for (let i = 2; i <= 999; i++) {
+      const candidate = (0, import_obsidian2.normalizePath)(`${stem} (${i}).md`);
+      if (!this.app.vault.getAbstractFileByPath(candidate)) {
+        return candidate;
+      }
+    }
+    return (0, import_obsidian2.normalizePath)(`${stem} (${makeTimestampSuffix()}).md`);
+  }
+};
+
 // src/textInspector.ts
 var TextInspectorPanel = class {
   constructor(parentEl, callbacks) {
@@ -422,8 +1865,9 @@ var TextInspectorPanel = class {
   }
   show(textObj) {
     this.currentTextObj = textObj;
+    const doc = this.parentEl.ownerDocument ?? activeDocument;
     if (!this.el) {
-      this.el = activeDocument.createElement("div");
+      this.el = doc.createElement("div");
       this.el.className = "pmcq-text-inspector";
       this.el.addEventListener("pointerdown", (e) => e.stopPropagation());
       this.el.addEventListener("click", (e) => e.stopPropagation());
@@ -453,7 +1897,7 @@ var TextInspectorPanel = class {
   }
   render() {
     if (!this.el || !this.currentTextObj) return;
-    const doc = activeDocument;
+    const doc = this.parentEl.ownerDocument ?? activeDocument;
     const t = this.currentTextObj;
     this.el.replaceChildren();
     const header = doc.createElement("div");
@@ -626,7 +2070,7 @@ var TextInspectorPanel = class {
     this.el.appendChild(actions);
   }
   createSection(labelText) {
-    const doc = activeDocument;
+    const doc = this.parentEl.ownerDocument ?? activeDocument;
     const sec = doc.createElement("div");
     sec.className = "pmcq-inspector-section";
     const label = doc.createElement("div");
@@ -636,7 +2080,7 @@ var TextInspectorPanel = class {
     return sec;
   }
   buildColorSection(labelText, swatches, currentValue, onSelect) {
-    const doc = activeDocument;
+    const doc = this.parentEl.ownerDocument ?? activeDocument;
     const sec = this.createSection(labelText);
     const row = doc.createElement("div");
     row.className = "pmcq-swatch-row";
@@ -730,9 +2174,8 @@ var TOOL_ICON_DEFS = {
     ]
   }
 };
-function createToolIconSvg(iconName) {
+function createToolIconSvg(iconName, doc = activeDocument) {
   const def = TOOL_ICON_DEFS[iconName] ?? TOOL_ICON_DEFS.select;
-  const doc = activeDocument;
   const svg = doc.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("fill", "none");
@@ -757,8 +2200,14 @@ var MODE_COLORS = {
   eraser: "#dc2626",
   text: "#7c3aed"
 };
+var STYLE_UNDO_GROUP_MS = 500;
 function getEventElement(target) {
-  return target instanceof Element ? target : null;
+  if (!target || typeof target !== "object") return null;
+  return "closest" in target && typeof target.closest === "function" ? target : null;
+}
+function clonePage(page) {
+  if (!page) return null;
+  return deepClone(page);
 }
 function copyTextStyleFields(source, target) {
   if (source.fontFamily !== void 0) target.fontFamily = source.fontFamily;
@@ -791,20 +2240,31 @@ var PdfAnnotationSession = class {
     this.undoStack = [];
     this.redoStack = [];
     this.maxHistory = 60;
+    this.editingTextPage = null;
+    this.editingTextId = null;
+    this.editingBeforePage = null;
+    this.styleGroupPage = null;
+    this.styleGroupTextId = null;
+    this.styleGroupBeforePage = null;
+    this.styleGroupTimer = null;
     this.drawingState = null;
     this.pageOverlays = /* @__PURE__ */ new Map();
+    this.cleanupActiveGesture = null;
     this.toolbarEl = null;
     this.saveDotEl = null;
     this.statsEl = null;
     this._mutationObserver = null;
+    this._unsubscribeStorage = null;
     this._destroyed = false;
     this._scanning = false;
+    this._notifiedCorrupt = false;
+    this._notifiedConflict = false;
     this.plugin = plugin;
     this.leaf = leaf;
     this.file = file;
-    this.pdfPath = file.path;
+    this.pdfPath = (0, import_obsidian3.normalizePath)(file.path);
     this.containerEl = leaf.view.containerEl;
-    const computedPos = window.getComputedStyle(this.containerEl).position;
+    const computedPos = this.getWin().getComputedStyle(this.containerEl).position;
     if (!computedPos || computedPos === "static") {
       this.containerEl.classList.add("pmcq-rel-container");
     }
@@ -818,28 +2278,59 @@ var PdfAnnotationSession = class {
       onClose: () => this.clearSelection()
     });
     this._onPointerMoveGlobal = (e) => this.handleGlobalPointerMove(e);
-    this._onKeyDown = (e) => this.handleKeyDown(e);
+    this._onPointerLeaveContainer = () => this.clearCursor();
+    this._onWindowBlur = () => {
+      this.clearCursor();
+      this.cancelActiveGesture();
+    };
     this._onContainerPointerDown = (e) => this.handleContainerPointerDown(e);
+  }
+  getDoc() {
+    return this.containerEl.ownerDocument ?? activeDocument;
+  }
+  getWin() {
+    return this.getDoc().defaultView ?? window;
   }
   async init() {
     this.doc = await this.plugin.storage.load(this.pdfPath);
     if (this._destroyed) return;
+    this._unsubscribeStorage = this.plugin.storage.onStateChange((event) => {
+      this.handleStorageStateEvent(event);
+    });
     this.buildToolbar();
     this.attachObservers();
     this.scanAndMountPages();
     this.syncModeVisuals();
+    this.updateSaveIndicator(
+      this.plugin.storage.getStatus(this.pdfPath),
+      this.plugin.storage.getLastError(this.pdfPath)
+    );
+    if (this.plugin.storage.isCorrupt(this.pdfPath) && !this._notifiedCorrupt) {
+      this._notifiedCorrupt = true;
+      new import_obsidian3.Notice(
+        "Annotation file could not be loaded and is protected as read-only. Click the red ring icon on the toolbar for recovery options."
+      );
+    }
     this.containerEl.addEventListener("pointermove", this._onPointerMoveGlobal, true);
+    this.containerEl.addEventListener("pointerleave", this._onPointerLeaveContainer, false);
     this.containerEl.addEventListener("pointerdown", this._onContainerPointerDown, false);
-    window.addEventListener("keydown", this._onKeyDown, true);
+    this.getWin().addEventListener("blur", this._onWindowBlur, false);
   }
   destroy(skipSave = false) {
     this._destroyed = true;
-    if (!skipSave && this.doc) {
+    this.flushStyleUndoGroup();
+    this.cancelActiveGesture();
+    if (this._unsubscribeStorage) {
+      this._unsubscribeStorage();
+      this._unsubscribeStorage = null;
+    }
+    if (!skipSave && this.doc && this.plugin.storage.isDirty(this.pdfPath)) {
       void this.plugin.storage.saveNow(this.pdfPath, this.doc);
     }
     this.containerEl.removeEventListener("pointermove", this._onPointerMoveGlobal, true);
+    this.containerEl.removeEventListener("pointerleave", this._onPointerLeaveContainer, false);
     this.containerEl.removeEventListener("pointerdown", this._onContainerPointerDown, false);
-    window.removeEventListener("keydown", this._onKeyDown, true);
+    this.getWin().removeEventListener("blur", this._onWindowBlur, false);
     if (this._mutationObserver) {
       this._mutationObserver.disconnect();
       this._mutationObserver = null;
@@ -857,6 +2348,134 @@ var PdfAnnotationSession = class {
     this.toolbarEl = null;
     this.inspector.destroy();
   }
+  clearCursor() {
+    this.cursor.inside = false;
+    this.cursor.pageNum = null;
+  }
+  cancelActiveGesture() {
+    if (this.cleanupActiveGesture) {
+      const fn = this.cleanupActiveGesture;
+      this.cleanupActiveGesture = null;
+      fn();
+    }
+    if (this.drawingState) {
+      const wasDraw = this.drawingState.mode === "draw";
+      const erasedAny = this.drawingState.mode === "erase" && this.drawingState.erasedAny;
+      this.drawingState = null;
+      if (wasDraw || erasedAny) {
+        this.persist();
+      }
+    }
+  }
+  handleStorageStateEvent(event) {
+    if (this._destroyed || event.pdfPath !== this.pdfPath) return;
+    if (event.reloaded) {
+      void this.reloadFromStorageCache();
+    }
+    this.updateSaveIndicator(event.status, event.error);
+    if (event.status === "corrupt" && !this._notifiedCorrupt) {
+      this._notifiedCorrupt = true;
+      new import_obsidian3.Notice(
+        event.error ?? "Annotation file could not be loaded and is protected as read-only."
+      );
+    } else if (event.status === "conflict" && !this._notifiedConflict) {
+      this._notifiedConflict = true;
+      new import_obsidian3.Notice(
+        "Annotation sync conflict detected. Click the purple dot on the toolbar to resolve without losing edits."
+      );
+    } else if (event.status === "saved") {
+      this._notifiedConflict = false;
+      if (!this.plugin.storage.isCorrupt(this.pdfPath)) {
+        this._notifiedCorrupt = false;
+      }
+    }
+  }
+  async reloadFromStorageCache() {
+    if (this._destroyed) return;
+    const latest = await this.plugin.storage.load(this.pdfPath);
+    if (this._destroyed) return;
+    if (this.doc !== latest) {
+      this.doc = latest;
+      this.clearSelection();
+      this.undoStack = [];
+      this.redoStack = [];
+      this.renderAllPages();
+    }
+  }
+  updateSaveIndicator(status, error) {
+    if (!this.saveDotEl) return;
+    this.saveDotEl.classList.remove(
+      "pmcq-saving",
+      "pmcq-dirty",
+      "pmcq-error",
+      "pmcq-conflict",
+      "pmcq-corrupt"
+    );
+    switch (status) {
+      case "dirty":
+        this.saveDotEl.classList.add("pmcq-dirty");
+        this.saveDotEl.title = "Unsaved changes\u2026";
+        break;
+      case "saving":
+        this.saveDotEl.classList.add("pmcq-saving");
+        this.saveDotEl.title = "Saving\u2026";
+        break;
+      case "error":
+        this.saveDotEl.classList.add("pmcq-error");
+        this.saveDotEl.title = `${error ?? "Save failed"} \xB7 Click to retry`;
+        break;
+      case "conflict":
+        this.saveDotEl.classList.add("pmcq-conflict");
+        this.saveDotEl.title = `${error ?? "Sync conflict"} \xB7 Click to resolve`;
+        break;
+      case "corrupt":
+        this.saveDotEl.classList.add("pmcq-corrupt");
+        this.saveDotEl.title = `${error ?? "Corrupt sidecar (read-only)"} \xB7 Click for recovery`;
+        break;
+      default:
+        this.saveDotEl.title = "Saved \u2713";
+        break;
+    }
+  }
+  handleSaveDotClick() {
+    const status = this.plugin.storage.getStatus(this.pdfPath);
+    if (status === "error") {
+      void this.plugin.storage.retrySave(this.pdfPath).then((ok) => {
+        new import_obsidian3.Notice(ok ? "Annotations saved successfully." : "Save retry failed. See console.");
+      });
+      return;
+    }
+    if (status === "conflict") {
+      const conflict = this.plugin.storage.getConflict(this.pdfPath);
+      if (!conflict) return;
+      new ConflictResolutionModal(this.plugin.app, this.pdfPath, conflict, (choice) => {
+        void this.plugin.storage.resolveConflict(this.pdfPath, choice).then((res) => {
+          if (!res.ok) {
+            new import_obsidian3.Notice(res.error ?? "Failed to resolve conflict.");
+            return;
+          }
+          new import_obsidian3.Notice(
+            res.backupPath ? `Conflict resolved. Backup saved to: ${res.backupPath}` : "Conflict resolved."
+          );
+        });
+      }).open();
+      return;
+    }
+    if (status === "corrupt") {
+      const reason = this.plugin.storage.getLastError(this.pdfPath) ?? "Unreadable sidecar file.";
+      new CorruptSidecarModal(this.plugin.app, this.pdfPath, reason, () => {
+        void this.plugin.storage.backupAndResetCorrupt(this.pdfPath).then((res) => {
+          if (!res.ok) {
+            new import_obsidian3.Notice(`Recovery failed: ${res.error ?? "unknown error"}`);
+            return;
+          }
+          new import_obsidian3.Notice(
+            res.backupPath ? `Original file backed up to: ${res.backupPath}` : "Annotation state reset."
+          );
+        });
+      }).open();
+    }
+  }
   // --------------------------------------------------------------------------
   // Page Discovery & Overlay Mounting
   // --------------------------------------------------------------------------
@@ -864,7 +2483,7 @@ var PdfAnnotationSession = class {
     this._mutationObserver = new MutationObserver((mutations) => {
       if (this._destroyed) return;
       const relevant = !mutations || mutations.some((m) => {
-        const t = m.target instanceof Element ? m.target : null;
+        const t = getEventElement(m.target);
         if (t && (t.closest(".pmcq-page-overlay") || t.closest(".pmcq-toolbar") || t.closest(".pmcq-text-inspector"))) {
           return false;
         }
@@ -910,22 +2529,40 @@ var PdfAnnotationSession = class {
     }
   }
   mountPageOverlay(pageEl, pageNum) {
-    const pos = window.getComputedStyle(pageEl).position;
+    const doc = this.getDoc();
+    const win = this.getWin();
+    const pos = win.getComputedStyle(pageEl).position;
     if (!pos || pos === "static") {
       pageEl.classList.add("pmcq-rel-container");
     }
     const stale = pageEl.querySelectorAll(".pmcq-page-overlay");
     stale.forEach((el) => el.remove());
-    const overlayEl = activeDocument.createElement("div");
+    const overlayEl = doc.createElement("div");
     overlayEl.className = "pmcq-page-overlay";
     overlayEl.dataset.pmcqPage = String(pageNum);
-    const svgEl = activeDocument.createElementNS(SVG_NS, "svg");
+    const svgEl = doc.createElementNS(SVG_NS, "svg");
     svgEl.classList.add("pmcq-ink-layer");
     overlayEl.appendChild(svgEl);
-    overlayEl.addEventListener("pointerdown", (e) => this.handleOverlayPointerDown(e, pageNum, overlayEl));
-    overlayEl.addEventListener("pointermove", (e) => this.handleOverlayPointerMove(e, pageNum, overlayEl));
-    overlayEl.addEventListener("pointerup", (e) => this.handleOverlayPointerUp(e, pageNum, overlayEl));
-    overlayEl.addEventListener("pointercancel", (e) => this.handleOverlayPointerUp(e, pageNum, overlayEl));
+    overlayEl.addEventListener(
+      "pointerdown",
+      (e) => this.handleOverlayPointerDown(e, pageNum, overlayEl)
+    );
+    overlayEl.addEventListener(
+      "pointermove",
+      (e) => this.handleOverlayPointerMove(e, pageNum, overlayEl)
+    );
+    overlayEl.addEventListener(
+      "pointerup",
+      (e) => this.handleOverlayPointerUp(e, pageNum, overlayEl)
+    );
+    overlayEl.addEventListener(
+      "pointercancel",
+      (e) => this.handleOverlayPointerUp(e, pageNum, overlayEl)
+    );
+    overlayEl.addEventListener(
+      "lostpointercapture",
+      (e) => this.handleOverlayLostCapture(e, pageNum)
+    );
     const resizeObserver = new ResizeObserver(() => {
       if (!this._destroyed) {
         this.renderPage(pageNum);
@@ -937,6 +2574,9 @@ var PdfAnnotationSession = class {
     this.syncOverlayClasses(overlayEl);
     this.renderPage(pageNum);
   }
+  // --------------------------------------------------------------------------
+  // Document Data Helpers & Per-Page Grouped Undo/Redo
+  // --------------------------------------------------------------------------
   getPageData(pageNum, create = false) {
     const key = String(pageNum);
     if (!this.doc) {
@@ -947,45 +2587,83 @@ var PdfAnnotationSession = class {
     }
     return this.doc.pages[key] ?? { stamps: [], texts: [], strokes: [] };
   }
-  pushHistory() {
+  pushPageHistory(pageNum, beforeSnapshot) {
     if (!this.doc) return;
-    this.undoStack.push(deepClone(this.doc.pages));
+    const key = String(pageNum);
+    const before = beforeSnapshot !== void 0 ? beforeSnapshot : clonePage(this.doc.pages[key]);
+    this.undoStack.push({ kind: "page", pages: { [key]: before } });
     if (this.undoStack.length > this.maxHistory) {
       this.undoStack.shift();
     }
     this.redoStack = [];
   }
+  applyHistoryEntry(entry) {
+    const inverse = {};
+    if (!this.doc) return { kind: entry.kind, pages: inverse };
+    for (const [pageNum, snapshot] of Object.entries(entry.pages)) {
+      inverse[pageNum] = clonePage(this.doc.pages[pageNum]);
+      if (snapshot === null) {
+        delete this.doc.pages[pageNum];
+      } else {
+        this.doc.pages[pageNum] = deepClone(snapshot);
+      }
+    }
+    return { kind: entry.kind, pages: inverse };
+  }
+  flushStyleUndoGroup() {
+    if (this.styleGroupTimer !== null) {
+      this.getWin().clearTimeout(this.styleGroupTimer);
+      this.styleGroupTimer = null;
+    }
+    if (this.styleGroupPage && this.styleGroupBeforePage !== null) {
+      const pageKey = this.styleGroupPage;
+      const before = this.styleGroupBeforePage;
+      this.styleGroupPage = null;
+      this.styleGroupTextId = null;
+      this.styleGroupBeforePage = null;
+      this.pushPageHistory(pageKey, before);
+    } else {
+      this.styleGroupPage = null;
+      this.styleGroupTextId = null;
+      this.styleGroupBeforePage = null;
+    }
+  }
   undo() {
-    if (!this.doc || this.undoStack.length === 0) return;
-    const prev = this.undoStack.pop();
-    if (!prev) return;
-    this.redoStack.push(deepClone(this.doc.pages));
-    this.doc.pages = prev;
+    if (!this.doc) return;
+    this.flushStyleUndoGroup();
+    if (this.undoStack.length === 0) return;
+    const entry = this.undoStack.pop();
+    if (!entry) return;
+    const inverse = this.applyHistoryEntry(entry);
+    this.redoStack.push(inverse);
     this.clearSelection();
-    this.renderAllPages();
+    for (const pageNum of Object.keys(entry.pages)) {
+      this.renderPage(pageNum);
+    }
+    this.updateStatsBadge();
     this.persist();
   }
   redo() {
-    if (!this.doc || this.redoStack.length === 0) return;
-    const next = this.redoStack.pop();
-    if (!next) return;
-    this.undoStack.push(deepClone(this.doc.pages));
-    this.doc.pages = next;
+    if (!this.doc) return;
+    this.flushStyleUndoGroup();
+    if (this.redoStack.length === 0) return;
+    const entry = this.redoStack.pop();
+    if (!entry) return;
+    const inverse = this.applyHistoryEntry(entry);
+    this.undoStack.push(inverse);
     this.clearSelection();
-    this.renderAllPages();
+    for (const pageNum of Object.keys(entry.pages)) {
+      this.renderPage(pageNum);
+    }
+    this.updateStatsBadge();
     this.persist();
   }
   persist() {
     if (!this.doc) return;
     this.updateStatsBadge();
-    if (this.saveDotEl) {
-      this.saveDotEl.classList.add("pmcq-saving");
-      this.saveDotEl.title = "Saving\u2026";
-    }
-    this.plugin.storage.scheduleSave(this.pdfPath, this.doc, () => {
-      if (!this._destroyed && this.saveDotEl) {
-        this.saveDotEl.classList.remove("pmcq-saving");
-        this.saveDotEl.title = "Saved \u2713";
+    this.plugin.storage.scheduleSave(this.pdfPath, this.doc, (status, error) => {
+      if (!this._destroyed) {
+        this.updateSaveIndicator(status, error);
       }
     });
   }
@@ -995,17 +2673,19 @@ var PdfAnnotationSession = class {
   setAnnotationMode(enabled) {
     this.annotationMode = Boolean(enabled);
     if (!this.annotationMode) {
+      this.cancelActiveGesture();
       this.clearSelection();
     }
     this.syncModeVisuals();
   }
   toggleAnnotationMode() {
     this.setAnnotationMode(!this.annotationMode);
-    new import_obsidian.Notice(
+    new import_obsidian3.Notice(
       this.annotationMode ? "PDF annotation mode: on (hotkeys active)" : "PDF annotation mode: off"
     );
   }
   setActiveTool(tool, stampShapeId = null) {
+    this.cancelActiveGesture();
     this.activeTool = tool;
     this.activeStampShapeId = tool === "stamp" ? stampShapeId : null;
     if (tool !== "select" && tool !== "text") {
@@ -1051,13 +2731,13 @@ var PdfAnnotationSession = class {
     }
   }
   // --------------------------------------------------------------------------
-  // Cursor Tracking & Keyboard Shortcuts
+  // Cursor Tracking & Routed Keyboard Shortcuts
   // --------------------------------------------------------------------------
   handleGlobalPointerMove(e) {
     const target = getEventElement(e.target);
     const pageEl = target ? target.closest(".page[data-page-number]") : null;
     if (!pageEl || !this.containerEl.contains(pageEl)) {
-      this.cursor.inside = false;
+      this.clearCursor();
       return;
     }
     const rect = pageEl.getBoundingClientRect();
@@ -1067,29 +2747,24 @@ var PdfAnnotationSession = class {
     this.cursor.ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
     this.cursor.inside = true;
   }
-  isThisLeafActive() {
-    const activeLeaf = this.plugin.app.workspace.getMostRecentLeaf();
-    if (activeLeaf && activeLeaf === this.leaf) return true;
-    return this.cursor.inside;
-  }
+  /**
+   * Handles a keyboard event routed exclusively to this session by the plugin.
+   */
   handleKeyDown(e) {
-    if (this._destroyed || !this.annotationMode) return;
-    if (!this.isThisLeafActive()) return;
+    if (this._destroyed || !this.annotationMode) return false;
+    if (e.isComposing || e.key === "Process") return false;
+    const targetEl = getEventElement(e.target);
+    const inThisEditable = targetEl && this.containerEl.contains(targetEl) && targetEl.closest(".pmcq-textbox-content");
     if (isEditableTarget(e.target)) {
-      if (e.key === "Escape") {
-        const targetEl = e.target instanceof HTMLElement ? e.target : null;
-        const editable = targetEl?.closest(".pmcq-textbox-content") ?? null;
-        if (editable) {
-          e.preventDefault();
-          e.stopPropagation();
-          editable.dataset.pmcqEscape = "1";
-          editable.blur();
-          this.clearSelection();
-        } else if (targetEl) {
-          targetEl.blur();
-        }
+      if (e.key === "Escape" && inThisEditable && inThisEditable instanceof HTMLElement) {
+        e.preventDefault();
+        e.stopPropagation();
+        inThisEditable.dataset.pmcqEscape = "1";
+        inThisEditable.blur();
+        this.clearSelection();
+        return true;
       }
-      return;
+      return false;
     }
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {
       const k = (e.key || "").toLowerCase();
@@ -1097,25 +2772,28 @@ var PdfAnnotationSession = class {
         e.preventDefault();
         e.stopPropagation();
         this.undo();
-        return;
+        return true;
       }
       if (k === "y" || k === "z" && e.shiftKey) {
         e.preventDefault();
         e.stopPropagation();
         this.redo();
-        return;
+        return true;
       }
+      return false;
     }
+    if (e.repeat) return false;
     if (e.key === "Escape") {
+      this.cancelActiveGesture();
       this.clearSelection();
       this.setActiveTool("select");
-      return;
+      return true;
     }
     if ((e.key === "Delete" || e.key === "Backspace") && this.selected) {
       e.preventDefault();
       e.stopPropagation();
       this.deleteSelected();
-      return;
+      return true;
     }
     const settings = this.plugin.pluginSettings;
     for (const shape of settings.shapes || []) {
@@ -1129,10 +2807,10 @@ var PdfAnnotationSession = class {
           if (fallbackPage) {
             this.addStamp(fallbackPage, 0.5, 0.5, shape);
           } else {
-            new import_obsidian.Notice("Move cursor over a PDF page to place a mark.");
+            new import_obsidian3.Notice("Move cursor over a PDF page to place a mark.");
           }
         }
-        return;
+        return true;
       }
     }
     if (settings.textboxKey && matchesKeyEvent(e, settings.textboxKey)) {
@@ -1144,23 +2822,31 @@ var PdfAnnotationSession = class {
         const ny = this.cursor.pageNum ? this.cursor.ny : 0.35;
         this.addTextbox(pageNum, nx, ny, true);
       } else {
-        new import_obsidian.Notice("Move cursor over a PDF page to add a textbox.");
+        new import_obsidian3.Notice("Move cursor over a PDF page to add a textbox.");
       }
-      return;
+      return true;
     }
     if (settings.selectKey && matchesKeyEvent(e, settings.selectKey)) {
       e.preventDefault();
       this.setActiveTool("select");
-    } else if (settings.penKey && matchesKeyEvent(e, settings.penKey)) {
+      return true;
+    }
+    if (settings.penKey && matchesKeyEvent(e, settings.penKey)) {
       e.preventDefault();
       this.setActiveTool("pen");
-    } else if (settings.highlighterKey && matchesKeyEvent(e, settings.highlighterKey)) {
+      return true;
+    }
+    if (settings.highlighterKey && matchesKeyEvent(e, settings.highlighterKey)) {
       e.preventDefault();
       this.setActiveTool("highlighter");
-    } else if (settings.eraserKey && matchesKeyEvent(e, settings.eraserKey)) {
+      return true;
+    }
+    if (settings.eraserKey && matchesKeyEvent(e, settings.eraserKey)) {
       e.preventDefault();
       this.setActiveTool("eraser");
+      return true;
     }
+    return false;
   }
   getFirstVisiblePageNum() {
     const containerRect = this.containerEl.getBoundingClientRect();
@@ -1181,14 +2867,23 @@ var PdfAnnotationSession = class {
   // --------------------------------------------------------------------------
   // Adding Stamps, Textboxes, and Strokes
   // --------------------------------------------------------------------------
+  guardWritable() {
+    if (this.plugin.storage.isCorrupt(this.pdfPath)) {
+      new import_obsidian3.Notice("Annotations are read-only because the sidecar file could not be validated.");
+      return false;
+    }
+    return true;
+  }
   addStamp(pageNum, nx, ny, shape) {
-    this.pushHistory();
+    if (!this.guardWritable()) return null;
+    this.flushStyleUndoGroup();
+    this.pushPageHistory(pageNum);
     const page = this.getPageData(pageNum, true);
     const stamp = {
       id: generateId("st"),
       shapeId: shape.id,
-      x: nx,
-      y: ny,
+      x: Math.max(0.01, Math.min(0.99, nx)),
+      y: Math.max(0.01, Math.min(0.99, ny)),
       size: shape.size || 28,
       color: shape.color || "#22c55e",
       strokeWidth: shape.strokeWidth ?? 3,
@@ -1209,11 +2904,13 @@ var PdfAnnotationSession = class {
     return stamp;
   }
   addTextbox(pageNum, nx, ny, autoFocus = true) {
-    this.pushHistory();
+    if (!this.guardWritable()) return null;
+    this.flushStyleUndoGroup();
+    this.pushPageHistory(pageNum);
     const page = this.getPageData(pageNum, true);
     const def = this.plugin.pluginSettings.defaultTextStyle;
     const boxWidth = def.width ?? 0.28;
-    const clampedX = Math.max(0.02, Math.min(0.96 - boxWidth, nx));
+    const clampedX = Math.max(0.02, Math.min(0.98 - boxWidth, nx));
     const clampedY = Math.max(0.02, Math.min(0.92, ny));
     const textObj = {
       id: generateId("tx"),
@@ -1249,14 +2946,14 @@ var PdfAnnotationSession = class {
           `[data-pmcq-text-id="${textObj.id}"]`
         );
         if (boxEl) {
-          this.enterTextEditMode(boxEl);
+          this.enterTextEditMode(boxEl, pageNum, textObj);
         }
       }
     }
     return textObj;
   }
   // --------------------------------------------------------------------------
-  // Pointer Interaction on Overlay (Draw, Erase, Click-Stamp, Click-Text)
+  // Pointer Interaction on Overlay (Strict pointerId tracking)
   // --------------------------------------------------------------------------
   handleContainerPointerDown(e) {
     if (!this.annotationMode) return;
@@ -1276,6 +2973,8 @@ var PdfAnnotationSession = class {
   }
   handleOverlayPointerDown(e, pageNum, overlayEl) {
     if (!this.annotationMode || e.button !== 0) return;
+    if (this.drawingState !== null) return;
+    if (e.pointerType === "touch" && e.isPrimary === false) return;
     const target = getEventElement(e.target);
     if (target && (target.closest(".pmcq-stamp") || target.closest(".pmcq-textbox"))) return;
     const { nx, ny } = this.getNormalizedCoords(e, overlayEl);
@@ -1297,15 +2996,17 @@ var PdfAnnotationSession = class {
       return;
     }
     if (this.activeTool === "pen" || this.activeTool === "highlighter") {
+      if (!this.guardWritable()) return;
       e.preventDefault();
       e.stopPropagation();
+      this.flushStyleUndoGroup();
       if (typeof overlayEl.setPointerCapture === "function") {
         try {
           overlayEl.setPointerCapture(e.pointerId);
         } catch {
         }
       }
-      this.pushHistory();
+      this.pushPageHistory(pageNum);
       const isHighlighter = this.activeTool === "highlighter";
       const stroke = {
         id: generateId("sk"),
@@ -1317,13 +3018,21 @@ var PdfAnnotationSession = class {
       };
       const page = this.getPageData(pageNum, true);
       page.strokes.push(stroke);
-      this.drawingState = { mode: "draw", pageNum, stroke, pointerId: e.pointerId };
-      this.renderInkLayer(pageNum);
+      const activePathEl = this.appendStrokeElement(pageNum, stroke);
+      this.drawingState = {
+        mode: "draw",
+        pageNum,
+        stroke,
+        activePathEl,
+        pointerId: e.pointerId
+      };
       return;
     }
     if (this.activeTool === "eraser") {
+      if (!this.guardWritable()) return;
       e.preventDefault();
       e.stopPropagation();
+      this.flushStyleUndoGroup();
       if (typeof overlayEl.setPointerCapture === "function") {
         try {
           overlayEl.setPointerCapture(e.pointerId);
@@ -1335,26 +3044,47 @@ var PdfAnnotationSession = class {
     }
   }
   handleOverlayPointerMove(e, pageNum, overlayEl) {
-    if (!this.drawingState || this.drawingState.pageNum !== pageNum) return;
-    const { nx, ny } = this.getNormalizedCoords(e, overlayEl);
+    if (!this.drawingState || this.drawingState.pageNum !== pageNum || this.drawingState.pointerId !== e.pointerId) {
+      return;
+    }
+    const { nx, ny, rect } = this.getNormalizedCoords(e, overlayEl);
     if (this.drawingState.mode === "draw") {
       const pts = this.drawingState.stroke.points;
       const prev = pts[pts.length - 1];
       if (!prev || Math.hypot(nx - prev[0], ny - prev[1]) > 2e-3) {
         pts.push([nx, ny]);
-        this.renderInkLayer(pageNum);
+        if (this.drawingState.activePathEl) {
+          const w = rect.width || 800;
+          const h = rect.height || 1e3;
+          this.drawingState.activePathEl.setAttribute("d", buildSmoothPath(pts, w, h));
+        } else {
+          this.renderInkLayer(pageNum);
+        }
       }
     } else if (this.drawingState.mode === "erase") {
       this.eraseAtPoint(pageNum, nx, ny);
     }
   }
   handleOverlayPointerUp(e, pageNum, overlayEl) {
-    if (!this.drawingState || this.drawingState.pageNum !== pageNum) return;
+    if (!this.drawingState || this.drawingState.pageNum !== pageNum || this.drawingState.pointerId !== e.pointerId) {
+      return;
+    }
     if (typeof overlayEl.releasePointerCapture === "function") {
       try {
         overlayEl.releasePointerCapture(e.pointerId);
       } catch {
       }
+    }
+    const wasDraw = this.drawingState.mode === "draw";
+    const erasedAny = this.drawingState.mode === "erase" && this.drawingState.erasedAny;
+    this.drawingState = null;
+    if (wasDraw || erasedAny) {
+      this.persist();
+    }
+  }
+  handleOverlayLostCapture(e, pageNum) {
+    if (!this.drawingState || this.drawingState.pageNum !== pageNum || this.drawingState.pointerId !== e.pointerId) {
+      return;
     }
     const wasDraw = this.drawingState.mode === "draw";
     const erasedAny = this.drawingState.mode === "erase" && this.drawingState.erasedAny;
@@ -1370,7 +3100,7 @@ var PdfAnnotationSession = class {
     const beforeStrokes = page.strokes.length;
     const remainingStrokes = page.strokes.filter((s) => !hitTestStroke(s, nx, ny, 0.018));
     if (remainingStrokes.length !== beforeStrokes) {
-      if (!this.drawingState.erasedAny) this.pushHistory();
+      if (!this.drawingState.erasedAny) this.pushPageHistory(pageNum);
       page.strokes = remainingStrokes;
       changed = true;
     }
@@ -1379,7 +3109,7 @@ var PdfAnnotationSession = class {
       (st) => Math.hypot(st.x - nx, st.y - ny) > 0.025
     );
     if (remainingStamps.length !== beforeStamps) {
-      if (!this.drawingState.erasedAny && !changed) this.pushHistory();
+      if (!this.drawingState.erasedAny && !changed) this.pushPageHistory(pageNum);
       page.stamps = remainingStamps;
       changed = true;
     }
@@ -1389,7 +3119,7 @@ var PdfAnnotationSession = class {
     }
   }
   // --------------------------------------------------------------------------
-  // Rendering Page Overlays
+  // Rendering Page Overlays (Preserves Active Editing Textbox!)
   // --------------------------------------------------------------------------
   renderAllPages() {
     for (const [pageNum] of this.pageOverlays.entries()) {
@@ -1404,17 +3134,63 @@ var PdfAnnotationSession = class {
     const rect = pageEl.getBoundingClientRect();
     const pageWidth = rect.width || 800;
     const scale = pageWidth / 800;
-    overlayEl.querySelectorAll(".pmcq-stamp, .pmcq-textbox").forEach((el) => el.remove());
+    const preservedBoxes = /* @__PURE__ */ new Map();
+    overlayEl.querySelectorAll(".pmcq-stamp").forEach((el) => el.remove());
+    overlayEl.querySelectorAll(".pmcq-textbox").forEach((el) => {
+      const id = el.dataset.pmcqTextId;
+      if (id && el.classList.contains("pmcq-editing")) {
+        preservedBoxes.set(id, el);
+      } else {
+        el.remove();
+      }
+    });
     this.renderInkLayer(pageNum);
     const page = this.getPageData(pageNum, false);
     for (const stamp of page.stamps || []) {
       const el = this.createStampElement(pageNum, stamp, scale, stamp.id === justPlacedStampId);
       overlayEl.appendChild(el);
     }
+    const activeTextIds = /* @__PURE__ */ new Set();
     for (const textObj of page.texts || []) {
-      const el = this.createTextboxElement(pageNum, textObj, scale);
-      overlayEl.appendChild(el);
+      activeTextIds.add(textObj.id);
+      const preserved = preservedBoxes.get(textObj.id);
+      if (preserved) {
+        this.applyTextboxStyles(preserved, textObj, scale);
+        preserved.classList.toggle(
+          "pmcq-selected",
+          Boolean(this.selected && this.selected.kind === "text" && this.selected.id === textObj.id)
+        );
+      } else {
+        const el = this.createTextboxElement(pageNum, textObj, scale);
+        overlayEl.appendChild(el);
+      }
     }
+    for (const [id, el] of preservedBoxes.entries()) {
+      if (!activeTextIds.has(id)) {
+        el.remove();
+      }
+    }
+  }
+  appendStrokeElement(pageNum, stroke) {
+    const entry = this.pageOverlays.get(String(pageNum));
+    if (!entry) return null;
+    const { pageEl, svgEl } = entry;
+    const rect = pageEl.getBoundingClientRect();
+    const w = rect.width || 800;
+    const h = rect.height || 1e3;
+    const scale = w / 800;
+    svgEl.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    const pathEl = this.getDoc().createElementNS(SVG_NS, "path");
+    pathEl.classList.add("pmcq-stroke");
+    if (stroke.tool === "highlighter") {
+      pathEl.classList.add("pmcq-highlighter");
+    }
+    pathEl.setAttribute("d", buildSmoothPath(stroke.points, w, h));
+    pathEl.setAttribute("stroke", stroke.color || "#3b82f6");
+    pathEl.setAttribute("stroke-width", String((stroke.width || 2.5) * scale));
+    pathEl.setAttribute("stroke-opacity", String(stroke.opacity ?? 1));
+    svgEl.appendChild(pathEl);
+    return pathEl;
   }
   renderInkLayer(pageNum) {
     const entry = this.pageOverlays.get(String(pageNum));
@@ -1427,8 +3203,9 @@ var PdfAnnotationSession = class {
     svgEl.setAttribute("viewBox", `0 0 ${w} ${h}`);
     svgEl.replaceChildren();
     const page = this.getPageData(pageNum, false);
+    const doc = this.getDoc();
     for (const stroke of page.strokes || []) {
-      const pathEl = activeDocument.createElementNS(SVG_NS, "path");
+      const pathEl = doc.createElementNS(SVG_NS, "path");
       pathEl.classList.add("pmcq-stroke");
       if (stroke.tool === "highlighter") {
         pathEl.classList.add("pmcq-highlighter");
@@ -1438,10 +3215,13 @@ var PdfAnnotationSession = class {
       pathEl.setAttribute("stroke-width", String((stroke.width || 2.5) * scale));
       pathEl.setAttribute("stroke-opacity", String(stroke.opacity ?? 1));
       svgEl.appendChild(pathEl);
+      if (this.drawingState && this.drawingState.mode === "draw" && this.drawingState.pageNum === pageNum && this.drawingState.stroke.id === stroke.id) {
+        this.drawingState.activePathEl = pathEl;
+      }
     }
   }
   createStampElement(pageNum, stamp, scale, justPlaced = false) {
-    const el = activeDocument.createElement("div");
+    const el = this.getDoc().createElement("div");
     el.className = "pmcq-stamp";
     if (justPlaced) el.classList.add("pmcq-just-placed");
     if (this.selected && this.selected.kind === "stamp" && this.selected.id === stamp.id) {
@@ -1467,7 +3247,9 @@ var PdfAnnotationSession = class {
       if (!this.annotationMode) return;
       e.stopPropagation();
       if (this.activeTool === "eraser") {
-        this.pushHistory();
+        if (!this.guardWritable()) return;
+        this.flushStyleUndoGroup();
+        this.pushPageHistory(pageNum);
         const page = this.getPageData(pageNum, false);
         page.stamps = page.stamps.filter((s) => s.id !== stamp.id);
         this.renderPage(pageNum);
@@ -1475,12 +3257,12 @@ var PdfAnnotationSession = class {
         return;
       }
       this.selectItem("stamp", pageNum, stamp.id);
-      this.startDragItem(e, pageNum, stamp, el);
+      this.startDragItem(e, pageNum, stamp, el, "stamp");
     });
     return el;
   }
   createTextboxElement(pageNum, textObj, scale) {
-    const doc = activeDocument;
+    const doc = this.getDoc();
     const box = doc.createElement("div");
     box.className = "pmcq-textbox";
     box.dataset.pmcqTextId = textObj.id;
@@ -1495,7 +3277,7 @@ var PdfAnnotationSession = class {
       if (!this.annotationMode) return;
       e.stopPropagation();
       this.selectItem("text", pageNum, textObj.id, textObj);
-      this.startDragItem(e, pageNum, textObj, box);
+      this.startDragItem(e, pageNum, textObj, box, "text");
     });
     box.appendChild(handle);
     const content = doc.createElement("div");
@@ -1518,7 +3300,9 @@ var PdfAnnotationSession = class {
       if (!this.annotationMode) return;
       e.stopPropagation();
       if (this.activeTool === "eraser") {
-        this.pushHistory();
+        if (!this.guardWritable()) return;
+        this.flushStyleUndoGroup();
+        this.pushPageHistory(pageNum);
         const page = this.getPageData(pageNum, false);
         page.texts = page.texts.filter((t) => t.id !== textObj.id);
         this.clearSelection();
@@ -1530,15 +3314,16 @@ var PdfAnnotationSession = class {
         return;
       }
       this.selectItem("text", pageNum, textObj.id, textObj);
-      this.startDragItem(e, pageNum, textObj, box);
+      this.startDragItem(e, pageNum, textObj, box, "text");
     });
     box.addEventListener("dblclick", (e) => {
       if (!this.annotationMode) return;
       e.stopPropagation();
       this.selectItem("text", pageNum, textObj.id, textObj);
-      this.enterTextEditMode(box);
+      this.enterTextEditMode(box, pageNum, textObj);
     });
     content.addEventListener("input", () => {
+      if (!this.guardWritable()) return;
       textObj.text = content.innerText;
       this.persist();
     });
@@ -1557,6 +3342,14 @@ var PdfAnnotationSession = class {
       const isEmpty = rawText.trim().length === 0;
       const escaped = content.dataset.pmcqEscape === "1";
       delete content.dataset.pmcqEscape;
+      const hadEditSnapshot = this.editingTextPage === String(pageNum) && this.editingTextId === textObj.id && this.editingBeforePage !== null;
+      const beforeSnapshot = hadEditSnapshot ? this.editingBeforePage : null;
+      const beforeText = beforeSnapshot?.texts.find((t) => t.id === textObj.id)?.text ?? null;
+      if (hadEditSnapshot) {
+        this.editingTextPage = null;
+        this.editingTextId = null;
+        this.editingBeforePage = null;
+      }
       const related = getEventElement(e.relatedTarget);
       const movedToInspector = !escaped && Boolean(related && related.closest(".pmcq-text-inspector"));
       if (isEmpty && !movedToInspector) {
@@ -1570,6 +3363,9 @@ var PdfAnnotationSession = class {
         return;
       }
       textObj.text = rawText;
+      if (hadEditSnapshot && beforeText !== null && beforeText !== rawText) {
+        this.pushPageHistory(pageNum, beforeSnapshot);
+      }
       if (escaped && this.selected && this.selected.kind === "text" && this.selected.id === textObj.id) {
         this.clearSelection();
       }
@@ -1610,17 +3406,25 @@ var PdfAnnotationSession = class {
       box.style.border = `${bw}px ${textObj.borderStyle} ${textObj.borderColor || "#f59e0b"}`;
     }
   }
-  enterTextEditMode(boxEl) {
+  enterTextEditMode(boxEl, pageNum, textObj) {
     const content = boxEl.querySelector(".pmcq-textbox-content");
     if (!content) return;
+    this.flushStyleUndoGroup();
+    if (this.editingTextId !== textObj.id) {
+      this.editingTextPage = String(pageNum);
+      this.editingTextId = textObj.id;
+      this.editingBeforePage = clonePage(this.getPageData(pageNum, false));
+    }
     boxEl.classList.add("pmcq-editing");
     content.contentEditable = "true";
     content.focus();
     try {
-      const range = activeDocument.createRange();
+      const doc = this.getDoc();
+      const win = this.getWin();
+      const range = doc.createRange();
       range.selectNodeContents(content);
       range.collapse(false);
-      const sel = window.getSelection();
+      const sel = win.getSelection();
       if (sel) {
         sel.removeAllRanges();
         sel.addRange(range);
@@ -1629,7 +3433,7 @@ var PdfAnnotationSession = class {
     }
   }
   // --------------------------------------------------------------------------
-  // Selection, Dragging, Resizing, and Auto-Remembered Text Style
+  // Selection, Dragging, Resizing, and Grouped Auto-Remembered Text Style
   // --------------------------------------------------------------------------
   selectItem(kind, pageNum, id, textObj = null) {
     this.selected = { kind, pageNum: String(pageNum), id };
@@ -1651,6 +3455,7 @@ var PdfAnnotationSession = class {
     }
   }
   clearSelection() {
+    this.flushStyleUndoGroup();
     this.selected = null;
     this.containerEl.querySelectorAll(".pmcq-selected").forEach((el) => {
       el.classList.remove("pmcq-selected");
@@ -1658,10 +3463,11 @@ var PdfAnnotationSession = class {
     this.inspector.hide();
   }
   deleteSelected() {
-    if (!this.selected) return;
+    if (!this.selected || !this.guardWritable()) return;
+    this.flushStyleUndoGroup();
     const { kind, pageNum, id } = this.selected;
     const page = this.getPageData(pageNum, false);
-    this.pushHistory();
+    this.pushPageHistory(pageNum);
     if (kind === "stamp") {
       page.stamps = page.stamps.filter((s) => s.id !== id);
     } else {
@@ -1673,10 +3479,24 @@ var PdfAnnotationSession = class {
   }
   handleSelectedTextStyleChange(patch) {
     if (!this.selected || this.selected.kind !== "text") return;
+    if (!this.guardWritable()) return;
     const { pageNum, id } = this.selected;
     const page = this.getPageData(pageNum, false);
     const textObj = page.texts.find((t) => t.id === id);
     if (!textObj) return;
+    if (this.styleGroupPage !== pageNum || this.styleGroupTextId !== id) {
+      this.flushStyleUndoGroup();
+      this.styleGroupPage = pageNum;
+      this.styleGroupTextId = id;
+      this.styleGroupBeforePage = clonePage(page);
+    }
+    const win = this.getWin();
+    if (this.styleGroupTimer !== null) {
+      win.clearTimeout(this.styleGroupTimer);
+    }
+    this.styleGroupTimer = win.setTimeout(() => {
+      this.flushStyleUndoGroup();
+    }, STYLE_UNDO_GROUP_MS);
     Object.assign(textObj, patch);
     void this.saveTextStyleAsDefault(textObj, false);
     const entry = this.pageOverlays.get(String(pageNum));
@@ -1691,66 +3511,107 @@ var PdfAnnotationSession = class {
     copyTextStyleFields(styleObj, this.plugin.pluginSettings.defaultTextStyle);
     await this.plugin.saveSettings();
     if (showNotice) {
-      new import_obsidian.Notice("Saved current text style as default!");
+      new import_obsidian3.Notice("Saved current text style as default!");
     }
   }
-  startDragItem(e, pageNum, item, el) {
+  startDragItem(e, pageNum, item, el, kind) {
+    if (e.button !== 0 || !this.guardWritable()) return;
+    if (e.pointerType === "touch" && e.isPrimary === false) return;
+    this.cancelActiveGesture();
     const entry = this.pageOverlays.get(String(pageNum));
     if (!entry) return;
     const rect = entry.pageEl.getBoundingClientRect();
+    const pointerId = e.pointerId;
     const startX = e.clientX;
     const startY = e.clientY;
     const origX = item.x;
     const origY = item.y;
+    const beforeSnapshot = clonePage(this.getPageData(pageNum, false));
     let moved = false;
+    const win = this.getWin();
     const onMove = (ev) => {
+      if (ev.pointerId !== pointerId) return;
       const dx = ev.clientX - startX;
       const dy = ev.clientY - startY;
       if (!moved && Math.hypot(dx, dy) > 3) {
         moved = true;
-        this.pushHistory();
       }
       if (!moved) return;
-      item.x = Math.max(0.01, Math.min(0.98, origX + dx / (rect.width || 1)));
-      item.y = Math.max(0.01, Math.min(0.98, origY + dy / (rect.height || 1)));
+      const maxX = kind === "text" ? Math.max(0.01, 0.99 - (item.width ?? 0.28)) : 0.99;
+      const maxY = kind === "text" ? 0.95 : 0.99;
+      item.x = Math.max(0.01, Math.min(maxX, origX + dx / (rect.width || 1)));
+      item.y = Math.max(0.01, Math.min(maxY, origY + dy / (rect.height || 1)));
       el.style.left = `${item.x * 100}%`;
       el.style.top = `${item.y * 100}%`;
     };
-    const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      if (moved) this.persist();
+    const cleanup = () => {
+      win.removeEventListener("pointermove", onMove);
+      win.removeEventListener("pointerup", onUp);
+      win.removeEventListener("pointercancel", onUp);
+      if (this.cleanupActiveGesture === cleanup) {
+        this.cleanupActiveGesture = null;
+      }
     };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    const onUp = (ev) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+      if (moved) {
+        this.flushStyleUndoGroup();
+        this.pushPageHistory(pageNum, beforeSnapshot);
+        this.persist();
+      }
+    };
+    this.cleanupActiveGesture = cleanup;
+    win.addEventListener("pointermove", onMove);
+    win.addEventListener("pointerup", onUp);
+    win.addEventListener("pointercancel", onUp);
   }
   startResizeTextbox(e, pageNum, textObj, box) {
+    if (e.button !== 0 || !this.guardWritable()) return;
+    if (e.pointerType === "touch" && e.isPrimary === false) return;
+    this.cancelActiveGesture();
     const entry = this.pageOverlays.get(String(pageNum));
     if (!entry) return;
     const rect = entry.pageEl.getBoundingClientRect();
+    const pointerId = e.pointerId;
     const startX = e.clientX;
     const origWidth = textObj.width || 0.28;
+    const beforeSnapshot = clonePage(this.getPageData(pageNum, false));
     let resized = false;
+    const win = this.getWin();
     const onMove = (ev) => {
+      if (ev.pointerId !== pointerId) return;
       const dx = ev.clientX - startX;
       if (!resized && Math.abs(dx) > 2) {
         resized = true;
-        this.pushHistory();
       }
       if (!resized) return;
-      textObj.width = Math.max(0.1, Math.min(0.95 - textObj.x, origWidth + dx / (rect.width || 1)));
+      const maxWidth = Math.max(0.1, 0.99 - textObj.x);
+      textObj.width = Math.max(0.1, Math.min(maxWidth, origWidth + dx / (rect.width || 1)));
       box.style.width = `${textObj.width * 100}%`;
     };
-    const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+    const cleanup = () => {
+      win.removeEventListener("pointermove", onMove);
+      win.removeEventListener("pointerup", onUp);
+      win.removeEventListener("pointercancel", onUp);
+      if (this.cleanupActiveGesture === cleanup) {
+        this.cleanupActiveGesture = null;
+      }
+    };
+    const onUp = (ev) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
       if (resized) {
+        this.flushStyleUndoGroup();
+        this.pushPageHistory(pageNum, beforeSnapshot);
         void this.saveTextStyleAsDefault({ width: textObj.width }, false);
         this.persist();
       }
     };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    this.cleanupActiveGesture = cleanup;
+    win.addEventListener("pointermove", onMove);
+    win.addEventListener("pointerup", onUp);
+    win.addEventListener("pointercancel", onUp);
   }
   // --------------------------------------------------------------------------
   // Compact Icon-Only Floating Toolbar + Collapsible Mode-Colored Pill
@@ -1801,6 +3662,7 @@ var PdfAnnotationSession = class {
   }
   updateCollapsedPillVisuals() {
     if (!this.toolbarEl || !this.toolbarCollapsed) return;
+    const doc = this.getDoc();
     const vis = this.getCollapsedModeVisuals();
     this.toolbarEl.style.backgroundColor = vis.bg;
     this.toolbarEl.style.boxShadow = this.annotationMode ? `0 0 0 2px ${hexToRgba(vis.bg, 0.45)}, 0 4px 14px rgba(0,0,0,0.45)` : "0 4px 12px rgba(0,0,0,0.38)";
@@ -1809,22 +3671,23 @@ var PdfAnnotationSession = class {
     if (!inner) return;
     inner.replaceChildren();
     if (vis.shape) {
-      const iconWrap = activeDocument.createElement("span");
+      const iconWrap = doc.createElement("span");
       iconWrap.className = "pmcq-icon-wrap-18";
       renderShapeInto(iconWrap, vis.shape, { color: "#ffffff", pixelSize: 18 });
       inner.appendChild(iconWrap);
     } else if (vis.iconName) {
-      inner.appendChild(createToolIconSvg(vis.iconName));
+      inner.appendChild(createToolIconSvg(vis.iconName, doc));
     }
     if (vis.badge) {
-      const badge = activeDocument.createElement("span");
+      const badge = doc.createElement("span");
       badge.className = "pmcq-collapsed-badge";
       badge.textContent = vis.badge;
       inner.appendChild(badge);
     }
   }
   buildToolbar(animate = false) {
-    const doc = activeDocument;
+    const doc = this.getDoc();
+    const win = this.getWin();
     if (this.toolbarEl && this.toolbarEl.parentElement) {
       this.toolbarEl.parentElement.removeChild(this.toolbarEl);
     }
@@ -1869,13 +3732,13 @@ var PdfAnnotationSession = class {
     collapseBtn.className = "pmcq-btn";
     collapseBtn.dataset.pmcqRole = "collapse";
     collapseBtn.title = "Collapse toolbar to floating icon";
-    collapseBtn.appendChild(createToolIconSvg("collapse"));
+    collapseBtn.appendChild(createToolIconSvg("collapse", doc));
     collapseBtn.onclick = () => this.toggleToolbarCollapsed();
     bar.appendChild(collapseBtn);
     const toggleBtn = doc.createElement("button");
     toggleBtn.className = "pmcq-btn pmcq-toggle-btn";
     toggleBtn.dataset.pmcqRole = "toggle";
-    toggleBtn.appendChild(createToolIconSvg("power"));
+    toggleBtn.appendChild(createToolIconSvg("power", doc));
     toggleBtn.onclick = () => this.toggleAnnotationMode();
     bar.appendChild(toggleBtn);
     bar.appendChild(this.createSep());
@@ -1892,7 +3755,7 @@ var PdfAnnotationSession = class {
       btn.className = "pmcq-btn";
       btn.dataset.pmcqTool = t.id;
       btn.title = `${t.label}${t.key ? ` (${t.key.toUpperCase()})` : ""}`;
-      btn.appendChild(createToolIconSvg(t.iconName));
+      btn.appendChild(createToolIconSvg(t.iconName, doc));
       if (t.key) {
         const badge = doc.createElement("span");
         badge.className = "pmcq-key-badge";
@@ -1956,19 +3819,19 @@ var PdfAnnotationSession = class {
     bar.appendChild(this.createSep());
     const undoBtn = doc.createElement("button");
     undoBtn.className = "pmcq-btn";
-    undoBtn.appendChild(createToolIconSvg("undo"));
+    undoBtn.appendChild(createToolIconSvg("undo", doc));
     undoBtn.title = "Undo (Ctrl+Z)";
     undoBtn.onclick = () => this.undo();
     bar.appendChild(undoBtn);
     const redoBtn = doc.createElement("button");
     redoBtn.className = "pmcq-btn";
-    redoBtn.appendChild(createToolIconSvg("redo"));
+    redoBtn.appendChild(createToolIconSvg("redo", doc));
     redoBtn.title = "Redo (Ctrl+Y)";
     redoBtn.onclick = () => this.redo();
     bar.appendChild(redoBtn);
     const exportBtn = doc.createElement("button");
     exportBtn.className = "pmcq-btn";
-    exportBtn.appendChild(createToolIconSvg("exportMd"));
+    exportBtn.appendChild(createToolIconSvg("exportMd", doc));
     exportBtn.title = "Export mistake notes to Markdown";
     exportBtn.onclick = () => {
       void this.exportMistakeNotes();
@@ -1982,8 +3845,15 @@ var PdfAnnotationSession = class {
     }
     this.saveDotEl = doc.createElement("span");
     this.saveDotEl.className = "pmcq-save-dot";
-    this.saveDotEl.title = "Saved \u2713";
+    this.saveDotEl.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.handleSaveDotClick();
+    });
     bar.appendChild(this.saveDotEl);
+    this.updateSaveIndicator(
+      this.plugin.storage.getStatus(this.pdfPath),
+      this.plugin.storage.getLastError(this.pdfPath)
+    );
     this.containerEl.appendChild(bar);
     this.refreshToolbarState();
     this.clampToolbarToContainer();
@@ -1991,8 +3861,8 @@ var PdfAnnotationSession = class {
       this.applyToolbarAnimationOrigin(bar);
       bar.classList.add("pmcq-anim-expand");
     }
-    if (typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(() => this.clampToolbarToContainer());
+    if (typeof win.requestAnimationFrame === "function") {
+      win.requestAnimationFrame(() => this.clampToolbarToContainer());
     }
   }
   applyToolbarAnimationOrigin(bar) {
@@ -2031,7 +3901,7 @@ var PdfAnnotationSession = class {
     this.toolbarEl.style.top = `${clampedTop}px`;
   }
   createSep() {
-    const sep = activeDocument.createElement("span");
+    const sep = this.getDoc().createElement("span");
     sep.className = "pmcq-toolbar-sep";
     return sep;
   }
@@ -2072,16 +3942,21 @@ var PdfAnnotationSession = class {
   }
   makeToolbarDraggable(bar, grip) {
     grip.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
+      this.cancelActiveGesture();
       const parentRect = this.containerEl.getBoundingClientRect();
       const barRect = bar.getBoundingClientRect();
+      const pointerId = e.pointerId;
       const offsetX = e.clientX - barRect.left;
       const offsetY = e.clientY - barRect.top;
+      const win = this.getWin();
       bar.classList.add("pmcq-dragged");
       bar.style.left = `${barRect.left - parentRect.left}px`;
       bar.style.top = `${barRect.top - parentRect.top}px`;
       const onMove = (ev) => {
+        if (ev.pointerId !== pointerId) return;
         const left = Math.max(
           8,
           Math.min(parentRect.width - barRect.width - 8, ev.clientX - parentRect.left - offsetX)
@@ -2095,12 +3970,22 @@ var PdfAnnotationSession = class {
         this.toolbarPos = { left, top };
         this.collapsedPos = null;
       };
-      const onUp = () => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
+      const cleanup = () => {
+        win.removeEventListener("pointermove", onMove);
+        win.removeEventListener("pointerup", onUp);
+        win.removeEventListener("pointercancel", onUp);
+        if (this.cleanupActiveGesture === cleanup) {
+          this.cleanupActiveGesture = null;
+        }
       };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      const onUp = (ev) => {
+        if (ev.pointerId !== pointerId) return;
+        cleanup();
+      };
+      this.cleanupActiveGesture = cleanup;
+      win.addEventListener("pointermove", onMove);
+      win.addEventListener("pointerup", onUp);
+      win.addEventListener("pointercancel", onUp);
     });
   }
   makeCollapsedPillInteractive(bar) {
@@ -2108,14 +3993,18 @@ var PdfAnnotationSession = class {
       if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
+      this.cancelActiveGesture();
       const parentRect = this.containerEl.getBoundingClientRect();
       const barRect = bar.getBoundingClientRect();
+      const pointerId = e.pointerId;
       const startX = e.clientX;
       const startY = e.clientY;
       const offsetX = e.clientX - barRect.left;
       const offsetY = e.clientY - barRect.top;
       let dragged = false;
+      const win = this.getWin();
       const onMove = (ev) => {
+        if (ev.pointerId !== pointerId) return;
         if (!dragged && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 4) {
           dragged = true;
           bar.classList.add("pmcq-dragged");
@@ -2127,43 +4016,84 @@ var PdfAnnotationSession = class {
         bar.style.top = `${top}px`;
         this.collapsedPos = { left, top };
       };
-      const onUp = () => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        if (!dragged) {
+      const cleanup = () => {
+        win.removeEventListener("pointermove", onMove);
+        win.removeEventListener("pointerup", onUp);
+        win.removeEventListener("pointercancel", onUp);
+        if (this.cleanupActiveGesture === cleanup) {
+          this.cleanupActiveGesture = null;
+        }
+      };
+      const onUp = (ev) => {
+        if (ev.pointerId !== pointerId) return;
+        cleanup();
+        if (!dragged && ev.type === "pointerup") {
           this.toggleToolbarCollapsed();
         }
       };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      this.cleanupActiveGesture = cleanup;
+      win.addEventListener("pointermove", onMove);
+      win.addEventListener("pointerup", onUp);
+      win.addEventListener("pointercancel", onUp);
     });
   }
-  async exportMistakeNotes() {
+  /**
+   * Non-destructive Markdown review export using managed markers.
+   * Preserves handwritten notes in existing files or prompts before modifying unmarked files.
+   */
+  async exportMistakeNotes(conflictChoiceOverride) {
     if (!this.doc) return;
-    const md = this.plugin.storage.buildMistakeNotesMarkdown(
+    const body = this.plugin.storage.buildMistakeNotesMarkdown(
       this.pdfPath,
       this.doc,
       this.plugin.pluginSettings.shapes
     );
     const baseName = this.pdfPath.replace(/\.pdf$/i, "");
-    const targetPath = (0, import_obsidian.normalizePath)(`${baseName} - MCQ Review Notes.md`);
+    const targetPath = (0, import_obsidian3.normalizePath)(`${baseName} - MCQ Review Notes.md`);
     try {
       const existing = this.plugin.app.vault.getAbstractFileByPath(targetPath);
-      if (existing instanceof import_obsidian.TFile) {
-        await this.plugin.app.vault.modify(existing, md);
-      } else {
-        await this.plugin.app.vault.create(targetPath, md);
+      if (existing instanceof import_obsidian3.TFile) {
+        const existingContent = await this.plugin.app.vault.read(existing);
+        if (hasExportMarkers(existingContent)) {
+          const updated = replaceMarkedExportSection(existingContent, body);
+          await this.plugin.app.vault.modify(existing, updated);
+          new import_obsidian3.Notice(`Updated MCQ review notes in: ${targetPath}`);
+          return;
+        }
+        const choice = conflictChoiceOverride ?? await new Promise((resolve) => {
+          new ExportConflictModal(this.plugin.app, targetPath, resolve).open();
+        });
+        if (choice === "cancel") return;
+        if (choice === "append") {
+          const updated = replaceMarkedExportSection(existingContent, body);
+          await this.plugin.app.vault.modify(existing, updated);
+          new import_obsidian3.Notice(`Appended MCQ review section to: ${targetPath}`);
+          return;
+        }
+        if (choice === "new-copy") {
+          const copyPath = this.plugin.storage.getNextAvailableExportPath(targetPath);
+          const content3 = replaceMarkedExportSection("", body);
+          await this.plugin.app.vault.create(copyPath, content3);
+          new import_obsidian3.Notice(`Exported MCQ review notes to: ${copyPath}`);
+          return;
+        }
+        const content2 = replaceMarkedExportSection("", body);
+        await this.plugin.app.vault.modify(existing, content2);
+        new import_obsidian3.Notice(`Replaced MCQ review notes in: ${targetPath}`);
+        return;
       }
-      new import_obsidian.Notice(`Exported MCQ review notes to: ${targetPath}`);
+      const content = replaceMarkedExportSection("", body);
+      await this.plugin.app.vault.create(targetPath, content);
+      new import_obsidian3.Notice(`Exported MCQ review notes to: ${targetPath}`);
     } catch (err) {
       console.error("[PDF MCQ Annotator] Export failed:", err);
-      new import_obsidian.Notice("Failed to export mistake notes. See console for details.");
+      new import_obsidian3.Notice("Failed to export mistake notes. See console for details.");
     }
   }
 };
 
 // src/settings.ts
-var import_obsidian2 = require("obsidian");
+var import_obsidian4 = require("obsidian");
 var ICON_REPLACEMENT_PRESETS = [
   {
     label: "\u2713 Modern Ring Tick",
@@ -2220,7 +4150,7 @@ var ICON_REPLACEMENT_PRESETS = [
 function isShapeType(val) {
   return val === "svg-path" || val === "svg-code" || val === "symbol";
 }
-var EditShapeIconModal = class extends import_obsidian2.Modal {
+var EditShapeIconModal = class extends import_obsidian4.Modal {
   constructor(app, shape, onSave) {
     super(app);
     this.originalShape = shape;
@@ -2270,7 +4200,7 @@ var EditShapeIconModal = class extends import_obsidian2.Modal {
       text: "Live preview (applies immediately to toolbar & stamps)",
       cls: "pmcq-inspector-label"
     });
-    new import_obsidian2.Setting(contentEl).setName("Icon type").setDesc("Switch between SVG path, raw SVG code, or any Unicode / emoji symbol.").addDropdown(
+    new import_obsidian4.Setting(contentEl).setName("Icon type").setDesc("Switch between SVG path, raw SVG code, or any Unicode / emoji symbol.").addDropdown(
       (dd) => dd.addOption("svg-path", "SVG path (d attribute)").addOption("svg-code", "Raw SVG code (<svg>...</svg>)").addOption("symbol", "Unicode / emoji symbol (\u2714, \u2718, \u2605, ?)").setValue(this.draft.type || "svg-path").onChange((val) => {
         if (isShapeType(val)) {
           this.draft.type = val;
@@ -2279,14 +4209,14 @@ var EditShapeIconModal = class extends import_obsidian2.Modal {
       })
     );
     if (this.draft.type === "symbol") {
-      new import_obsidian2.Setting(contentEl).setName("Symbol / emoji").setDesc("Type or paste any Unicode character or emoji.").addText(
+      new import_obsidian4.Setting(contentEl).setName("Symbol / emoji").setDesc("Type or paste any Unicode character or emoji.").addText(
         (text) => text.setValue(this.draft.symbol ?? "\u2714").onChange((val) => {
           this.draft.symbol = val || "\u2714";
           updatePreview();
         })
       );
     } else if (this.draft.type === "svg-path") {
-      new import_obsidian2.Setting(contentEl).setName("SVG path (d=...)").setDesc("Paste any SVG path d attribute string.").addTextArea((ta) => {
+      new import_obsidian4.Setting(contentEl).setName("SVG path (d=...)").setDesc("Paste any SVG path d attribute string.").addTextArea((ta) => {
         ta.setValue(this.draft.path ?? "").onChange((val) => {
           this.draft.path = val.trim();
           updatePreview();
@@ -2294,14 +4224,14 @@ var EditShapeIconModal = class extends import_obsidian2.Modal {
         ta.inputEl.rows = 3;
         ta.inputEl.classList.add("pmcq-full-width-input");
       });
-      new import_obsidian2.Setting(contentEl).setName("SVG viewBox").addText(
+      new import_obsidian4.Setting(contentEl).setName("SVG viewBox").addText(
         (text) => text.setValue(this.draft.viewBox ?? "0 0 24 24").onChange((val) => {
           this.draft.viewBox = val.trim() || "0 0 24 24";
           updatePreview();
         })
       );
     } else {
-      new import_obsidian2.Setting(contentEl).setName("Raw SVG code").setDesc("Paste any <svg>...</svg> markup. Use currentColor to inherit your chosen color.").addTextArea((ta) => {
+      new import_obsidian4.Setting(contentEl).setName("Raw SVG code").setDesc("Paste any <svg>...</svg> markup. Use currentColor to inherit your chosen color.").addTextArea((ta) => {
         ta.setValue(this.draft.svgCode ?? "").onChange((val) => {
           this.draft.svgCode = val.trim();
           updatePreview();
@@ -2310,7 +4240,7 @@ var EditShapeIconModal = class extends import_obsidian2.Modal {
         ta.inputEl.classList.add("pmcq-full-width-input");
       });
     }
-    new import_obsidian2.Setting(contentEl).addButton(
+    new import_obsidian4.Setting(contentEl).addButton(
       (btn) => btn.setButtonText("Save icon").setCta().onClick(() => {
         this.onSave({
           type: this.draft.type,
@@ -2326,7 +4256,7 @@ var EditShapeIconModal = class extends import_obsidian2.Modal {
     ).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
   }
 };
-var AddCustomShapeModal = class extends import_obsidian2.Modal {
+var AddCustomShapeModal = class extends import_obsidian4.Modal {
   constructor(app, plugin, onAdd) {
     super(app);
     this.plugin = plugin;
@@ -2390,12 +4320,12 @@ var AddCustomShapeModal = class extends import_obsidian2.Modal {
       text: "Live preview (updates as you edit below)",
       cls: "pmcq-inspector-label"
     });
-    new import_obsidian2.Setting(contentEl).setName("Shape name").addText(
+    new import_obsidian4.Setting(contentEl).setName("Shape name").addText(
       (text) => text.setValue(this.draft.name).onChange((val) => {
         this.draft.name = val.trim() || "Custom Stamp";
       })
     );
-    new import_obsidian2.Setting(contentEl).setName("Shape type").setDesc("Choose a Unicode/emoji symbol, an SVG path (d=...), or full SVG markup.").addDropdown(
+    new import_obsidian4.Setting(contentEl).setName("Shape type").setDesc("Choose a Unicode/emoji symbol, an SVG path (d=...), or full SVG markup.").addDropdown(
       (dd) => dd.addOption("symbol", "Unicode / emoji symbol (\u2605, ?, !, \u2192, \u{1F525})").addOption("svg-path", "SVG path (d attribute)").addOption("svg-code", "Raw SVG code (<svg>...</svg>)").setValue(this.draft.type).onChange((val) => {
         if (isShapeType(val)) {
           this.draft.type = val;
@@ -2404,14 +4334,14 @@ var AddCustomShapeModal = class extends import_obsidian2.Modal {
       })
     );
     if (this.draft.type === "symbol") {
-      new import_obsidian2.Setting(contentEl).setName("Symbol / emoji").setDesc("Any single character, Unicode symbol, or emoji.").addText(
+      new import_obsidian4.Setting(contentEl).setName("Symbol / emoji").setDesc("Any single character, Unicode symbol, or emoji.").addText(
         (text) => text.setValue(this.draft.symbol ?? "\u2605").onChange((val) => {
           this.draft.symbol = val || "\u2605";
           updatePreview();
         })
       );
     } else if (this.draft.type === "svg-path") {
-      new import_obsidian2.Setting(contentEl).setName("SVG path (d=...)").setDesc("Vector path inside a 24\xD724 viewBox (or customize viewBox below).").addTextArea((ta) => {
+      new import_obsidian4.Setting(contentEl).setName("SVG path (d=...)").setDesc("Vector path inside a 24\xD724 viewBox (or customize viewBox below).").addTextArea((ta) => {
         ta.setValue(this.draft.path ?? "").onChange((val) => {
           this.draft.path = val.trim();
           updatePreview();
@@ -2419,14 +4349,14 @@ var AddCustomShapeModal = class extends import_obsidian2.Modal {
         ta.inputEl.rows = 3;
         ta.inputEl.classList.add("pmcq-full-width-input");
       });
-      new import_obsidian2.Setting(contentEl).setName("SVG viewBox").addText(
+      new import_obsidian4.Setting(contentEl).setName("SVG viewBox").addText(
         (text) => text.setValue(this.draft.viewBox ?? "0 0 24 24").onChange((val) => {
           this.draft.viewBox = val.trim() || "0 0 24 24";
           updatePreview();
         })
       );
     } else {
-      new import_obsidian2.Setting(contentEl).setName("SVG code").setDesc("Paste an <svg>...</svg> snippet. Use currentColor to inherit the chosen color.").addTextArea((ta) => {
+      new import_obsidian4.Setting(contentEl).setName("SVG code").setDesc("Paste an <svg>...</svg> snippet. Use currentColor to inherit the chosen color.").addTextArea((ta) => {
         ta.setValue(this.draft.svgCode ?? "").onChange((val) => {
           this.draft.svgCode = val.trim();
           updatePreview();
@@ -2435,35 +4365,35 @@ var AddCustomShapeModal = class extends import_obsidian2.Modal {
         ta.inputEl.classList.add("pmcq-full-width-input");
       });
     }
-    new import_obsidian2.Setting(contentEl).setName("Keybinding").setDesc("Single key (e.g., s, 4, a) or combo (e.g., Shift+S) active in annotation mode.").addText(
+    new import_obsidian4.Setting(contentEl).setName("Keybinding").setDesc("Single key (e.g., s, 4, a) or combo (e.g., Shift+S) active in annotation mode.").addText(
       (text) => text.setValue(this.draft.key).onChange((val) => {
         this.draft.key = normalizeKeyCombo(val);
       })
     );
-    new import_obsidian2.Setting(contentEl).setName("Color").addColorPicker(
+    new import_obsidian4.Setting(contentEl).setName("Color").addColorPicker(
       (cp) => cp.setValue(this.draft.color).onChange((val) => {
         this.draft.color = val;
         updatePreview();
       })
     );
-    new import_obsidian2.Setting(contentEl).setName(`Size (${this.draft.size}px)`).addSlider(
+    new import_obsidian4.Setting(contentEl).setName(`Size (${this.draft.size}px)`).addSlider(
       (sl) => sl.setLimits(14, 72, 2).setValue(this.draft.size).onChange((val) => {
         this.draft.size = val;
         updatePreview();
       })
     );
     if (this.draft.type !== "symbol") {
-      new import_obsidian2.Setting(contentEl).setName("Stroke width").addSlider(
+      new import_obsidian4.Setting(contentEl).setName("Stroke width").addSlider(
         (sl) => sl.setLimits(1, 8, 0.2).setValue(this.draft.strokeWidth ?? 2.8).onChange((val) => {
           this.draft.strokeWidth = val;
           updatePreview();
         })
       );
     }
-    new import_obsidian2.Setting(contentEl).addButton(
+    new import_obsidian4.Setting(contentEl).addButton(
       (btn) => btn.setButtonText("Add shape").setCta().onClick(() => {
         if (!this.draft.name) {
-          new import_obsidian2.Notice("Please enter a shape name.");
+          new import_obsidian4.Notice("Please enter a shape name.");
           return;
         }
         this.onAdd(deepClone(this.draft));
@@ -2472,7 +4402,7 @@ var AddCustomShapeModal = class extends import_obsidian2.Modal {
     ).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
   }
 };
-var PdfMcqSettingTab = class extends import_obsidian2.PluginSettingTab {
+var PdfMcqSettingTab = class extends import_obsidian4.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
@@ -2480,29 +4410,58 @@ var PdfMcqSettingTab = class extends import_obsidian2.PluginSettingTab {
   display() {
     const { containerEl } = this;
     containerEl.empty();
-    new import_obsidian2.Setting(containerEl).setName("Storage & behavior").setHeading();
-    new import_obsidian2.Setting(containerEl).setName("JSON sidecar folder").setDesc(
-      "Vault folder where per-PDF JSON annotation files are stored (similar to Handwriting Natively)."
+    new import_obsidian4.Setting(containerEl).setName("Storage & behavior").setHeading();
+    let draftFolder = this.plugin.pluginSettings.storageFolder;
+    new import_obsidian4.Setting(containerEl).setName("JSON sidecar folder").setDesc(
+      "Vault folder where per-PDF JSON annotation files are stored. Click apply & migrate to safely move existing sidecars."
     ).addText(
-      (text) => text.setPlaceholder(".pdf-mcq-annotations").setValue(this.plugin.pluginSettings.storageFolder).onChange(async (val) => {
-        this.plugin.pluginSettings.storageFolder = val.trim() || ".pdf-mcq-annotations";
-        await this.plugin.saveSettings();
+      (text) => text.setPlaceholder(".pdf-mcq-annotations").setValue(draftFolder).onChange((val) => {
+        draftFolder = val;
+      })
+    ).addButton(
+      (btn) => btn.setButtonText("Apply & migrate").setCta().onClick(async () => {
+        const check = validateStorageFolder(draftFolder, this.app.vault.configDir);
+        if (!check.ok) {
+          new import_obsidian4.Notice(`Invalid sidecar folder: ${check.error ?? "unknown error"}`);
+          return;
+        }
+        if (check.normalized === this.plugin.storage.getStorageFolder()) {
+          new import_obsidian4.Notice("Sidecar folder is unchanged.");
+          return;
+        }
+        btn.setDisabled(true);
+        try {
+          const result = await this.plugin.storage.migrateStorageFolder(check.normalized);
+          if (!result.ok) {
+            new import_obsidian4.Notice(result.error ?? "Folder migration failed. No changes were applied.");
+            return;
+          }
+          this.plugin.pluginSettings.storageFolder = result.toFolder;
+          await this.plugin.saveSettings();
+          this.plugin.refreshAllSessions();
+          this.display();
+          new import_obsidian4.Notice(
+            result.moved > 0 ? `Migrated ${result.moved} annotation file(s) to "${result.toFolder}".` : `Sidecar folder updated to "${result.toFolder}".`
+          );
+        } finally {
+          btn.setDisabled(false);
+        }
       })
     );
-    new import_obsidian2.Setting(containerEl).setName("Start PDFs with annotation mode on").setDesc("If disabled (recommended), toggle on via the toolbar power icon or command hotkey.").addToggle(
+    new import_obsidian4.Setting(containerEl).setName("Start PDFs with annotation mode on").setDesc("If disabled (recommended), toggle on via the toolbar power icon or command hotkey.").addToggle(
       (t) => t.setValue(this.plugin.pluginSettings.annotationModeDefault).onChange(async (val) => {
         this.plugin.pluginSettings.annotationModeDefault = val;
         await this.plugin.saveSettings();
       })
     );
-    new import_obsidian2.Setting(containerEl).setName("Show live MCQ counter on toolbar").setDesc("Displays compact \u2713 tick, \u2717 cross, and \u270E note counts on the toolbar.").addToggle(
+    new import_obsidian4.Setting(containerEl).setName("Show live MCQ counter on toolbar").setDesc("Displays compact \u2713 tick, \u2717 cross, and \u270E note counts on the toolbar.").addToggle(
       (t) => t.setValue(this.plugin.pluginSettings.showStatsBadge).onChange(async (val) => {
         this.plugin.pluginSettings.showStatsBadge = val;
         await this.plugin.saveSettings();
         this.plugin.refreshAllSessions();
       })
     );
-    new import_obsidian2.Setting(containerEl).setName("Textbox & tool hotkeys (active in annotation mode)").setHeading();
+    new import_obsidian4.Setting(containerEl).setName("Textbox & tool hotkeys (active in annotation mode)").setHeading();
     const keyBindings = [
       {
         field: "textboxKey",
@@ -2523,7 +4482,7 @@ var PdfMcqSettingTab = class extends import_obsidian2.PluginSettingTab {
       }
     ];
     for (const kb of keyBindings) {
-      new import_obsidian2.Setting(containerEl).setName(kb.name).setDesc(kb.desc).addText(
+      new import_obsidian4.Setting(containerEl).setName(kb.name).setDesc(kb.desc).addText(
         (text) => text.setValue(this.plugin.pluginSettings[kb.field] || "").onChange(async (val) => {
           this.plugin.pluginSettings[kb.field] = normalizeKeyCombo(val);
           await this.plugin.saveSettings();
@@ -2531,8 +4490,8 @@ var PdfMcqSettingTab = class extends import_obsidian2.PluginSettingTab {
         })
       );
     }
-    new import_obsidian2.Setting(containerEl).setName("Shapes & cursor-stamp keybindings").setHeading();
-    new import_obsidian2.Setting(containerEl).setName("Manage shapes").setDesc(
+    new import_obsidian4.Setting(containerEl).setName("Shapes & cursor-stamp keybindings").setHeading();
+    new import_obsidian4.Setting(containerEl).setName("Manage shapes").setDesc(
       "Customize or replace the icon of built-in tick, cross, and circle marks, or add unlimited new SVG / Unicode / emoji shapes."
     ).addButton(
       (btn) => btn.setButtonText("+ Add custom shape").setCta().onClick(() => {
@@ -2542,7 +4501,7 @@ var PdfMcqSettingTab = class extends import_obsidian2.PluginSettingTab {
             await this.plugin.saveSettings();
             this.plugin.refreshAllSessions();
             this.display();
-            new import_obsidian2.Notice(`Added shape "${newShape.name}" (key: ${newShape.key || "none"})`);
+            new import_obsidian4.Notice(`Added shape "${newShape.name}" (key: ${newShape.key || "none"})`);
           })();
         }).open();
       })
@@ -2553,7 +4512,7 @@ var PdfMcqSettingTab = class extends import_obsidian2.PluginSettingTab {
         await this.plugin.saveSettings();
         this.plugin.refreshAllSessions();
         this.display();
-        new import_obsidian2.Notice("Built-in tick, cross, and circle shapes reset to defaults.");
+        new import_obsidian4.Notice("Built-in tick, cross, and circle shapes reset to defaults.");
       })
     );
     const keyCounts = /* @__PURE__ */ new Map();
@@ -2593,7 +4552,7 @@ var PdfMcqSettingTab = class extends import_obsidian2.PluginSettingTab {
             await this.plugin.saveSettings();
             this.plugin.refreshAllSessions();
             this.display();
-            new import_obsidian2.Notice(`Updated icon for "${shape.name}"`);
+            new import_obsidian4.Notice(`Updated icon for "${shape.name}"`);
           })();
         }).open();
       };
@@ -2687,215 +4646,46 @@ var PdfMcqSettingTab = class extends import_obsidian2.PluginSettingTab {
   }
 };
 
-// src/storage.ts
-var import_obsidian3 = require("obsidian");
-function isAnnotationDoc(value) {
-  if (typeof value !== "object" || value === null) return false;
-  return "pages" in value && typeof value.pages === "object" && value.pages !== null;
-}
-function fnv1aHash(str) {
-  let hash = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    hash ^= str.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
-}
-function createEmptyAnnotationDoc(pdfPath) {
-  return {
-    version: 1,
-    pdfPath,
-    updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    pages: {}
-  };
-}
-var AnnotationStorage = class {
-  constructor(app, getSettings) {
-    this.cache = /* @__PURE__ */ new Map();
-    this.saveTimers = /* @__PURE__ */ new Map();
-    this.app = app;
-    this.getSettings = getSettings;
-  }
-  getStorageFolder() {
-    const raw = (this.getSettings().storageFolder || ".pdf-mcq-annotations").trim();
-    const cleaned = raw.replace(/^\/+|\/+$/g, "") || ".pdf-mcq-annotations";
-    return (0, import_obsidian3.normalizePath)(cleaned);
-  }
-  getSidecarPath(pdfPath) {
-    const normalizedPdf = (0, import_obsidian3.normalizePath)(pdfPath);
-    const folder = this.getStorageFolder();
-    const baseName = normalizedPdf.replace(/\.pdf$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "_").slice(-64);
-    const hash = fnv1aHash(normalizedPdf);
-    return (0, import_obsidian3.normalizePath)(`${folder}/${baseName}__${hash}.json`);
-  }
-  async ensureFolderExists() {
-    const folder = this.getStorageFolder();
-    const adapter = this.app.vault.adapter;
-    const exists = await adapter.exists(folder);
-    if (!exists) {
-      const parts = folder.split("/").filter(Boolean);
-      let current = "";
-      for (const part of parts) {
-        current = (0, import_obsidian3.normalizePath)(current ? `${current}/${part}` : part);
-        if (!await adapter.exists(current)) {
-          await adapter.mkdir(current);
-        }
-      }
-    }
-  }
-  async load(pdfPath) {
-    const cached = this.cache.get(pdfPath);
-    if (cached) return cached;
-    const sidecarPath = this.getSidecarPath(pdfPath);
-    const adapter = this.app.vault.adapter;
-    try {
-      if (await adapter.exists(sidecarPath)) {
-        const raw = await adapter.read(sidecarPath);
-        const parsed = JSON.parse(raw);
-        if (isAnnotationDoc(parsed)) {
-          parsed.pdfPath = pdfPath;
-          this.cache.set(pdfPath, parsed);
-          return parsed;
-        }
-      }
-    } catch (err) {
-      console.error("[PDF MCQ Annotator] Failed to read sidecar:", sidecarPath, err);
-    }
-    const empty = createEmptyAnnotationDoc(pdfPath);
-    this.cache.set(pdfPath, empty);
-    return empty;
-  }
-  scheduleSave(pdfPath, doc, onSaved) {
-    this.cache.set(pdfPath, doc);
-    const existingTimer = this.saveTimers.get(pdfPath);
-    if (existingTimer !== void 0) {
-      window.clearTimeout(existingTimer);
-    }
-    const timer = window.setTimeout(() => {
-      this.saveTimers.delete(pdfPath);
-      void this.saveNow(pdfPath, doc).then(() => {
-        if (typeof onSaved === "function") onSaved();
-      });
-    }, 350);
-    this.saveTimers.set(pdfPath, timer);
-  }
-  async saveNow(pdfPath, doc) {
-    const existingTimer = this.saveTimers.get(pdfPath);
-    if (existingTimer !== void 0) {
-      window.clearTimeout(existingTimer);
-      this.saveTimers.delete(pdfPath);
-    }
-    const targetDoc = doc ?? this.cache.get(pdfPath);
-    if (!targetDoc) return;
-    targetDoc.pdfPath = pdfPath;
-    targetDoc.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    this.cache.set(pdfPath, targetDoc);
-    await this.ensureFolderExists();
-    const sidecarPath = this.getSidecarPath(pdfPath);
-    await this.app.vault.adapter.write(sidecarPath, JSON.stringify(targetDoc, null, 2));
-  }
-  async flushAll() {
-    const pendingPaths = Array.from(this.saveTimers.keys());
-    for (const p of pendingPaths) {
-      await this.saveNow(p, this.cache.get(p));
-    }
-  }
-  /**
-   * Automatically migrates the sidecar JSON when a PDF is renamed or moved in Obsidian.
-   */
-  async handlePdfRename(oldPath, newPath) {
-    const adapter = this.app.vault.adapter;
-    const oldSidecar = this.getSidecarPath(oldPath);
-    const newSidecar = this.getSidecarPath(newPath);
-    const cached = this.cache.get(oldPath);
-    if (cached) {
-      this.cache.delete(oldPath);
-      cached.pdfPath = newPath;
-      this.cache.set(newPath, cached);
-    }
-    try {
-      if (await adapter.exists(oldSidecar)) {
-        const raw = await adapter.read(oldSidecar);
-        const parsed = JSON.parse(raw);
-        if (isAnnotationDoc(parsed)) {
-          parsed.pdfPath = newPath;
-          parsed.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-          await this.ensureFolderExists();
-          await adapter.write(newSidecar, JSON.stringify(parsed, null, 2));
-          if (oldSidecar !== newSidecar && await adapter.exists(oldSidecar)) {
-            await adapter.remove(oldSidecar);
-          }
-        }
-      }
-    } catch (err) {
-      console.error("[PDF MCQ Annotator] Failed to migrate sidecar on rename:", err);
-    }
-  }
-  /**
-   * Builds a Markdown summary of MCQ counts and all mistake text notes with PDF page deep links.
-   */
-  buildMistakeNotesMarkdown(pdfPath, doc, shapes) {
-    const fileName = pdfPath.split("/").pop() || pdfPath;
-    const shapeMap = new Map((shapes || []).map((s) => [s.id, s]));
-    const pageNums = Object.keys(doc.pages || {}).map(Number).sort((a, b) => a - b);
-    const totals = /* @__PURE__ */ new Map();
-    let totalTexts = 0;
-    for (const p of pageNums) {
-      const page = doc.pages[String(p)];
-      if (!page) continue;
-      for (const st of page.stamps || []) {
-        totals.set(st.shapeId, (totals.get(st.shapeId) ?? 0) + 1);
-      }
-      totalTexts += (page.texts || []).filter((t) => (t.text || "").trim().length > 0).length;
-    }
-    const lines = [];
-    lines.push(`# MCQ Review Notes \u2014 ${fileName}`);
-    lines.push("");
-    lines.push(`- **Source PDF:** [[${pdfPath}]]`);
-    lines.push(`- **Updated:** ${(/* @__PURE__ */ new Date()).toLocaleString()}`);
-    const summaryParts = [];
-    for (const [shapeId, count] of totals.entries()) {
-      const shape = shapeMap.get(shapeId);
-      summaryParts.push(`${shape ? shape.name : shapeId}: **${count}**`);
-    }
-    summaryParts.push(`Mistake Notes: **${totalTexts}**`);
-    lines.push(`- **Summary:** ${summaryParts.join(" \xB7 ")}`);
-    lines.push("");
-    let hasNotes = false;
-    for (const p of pageNums) {
-      const page = doc.pages[String(p)];
-      if (!page) continue;
-      const nonEmptyTexts = (page.texts || []).filter((t) => (t.text || "").trim().length > 0);
-      if (nonEmptyTexts.length === 0) continue;
-      hasNotes = true;
-      lines.push(`## Page ${p} \u2014 [[${pdfPath}#page=${p}|Jump to Page ${p}]]`);
-      lines.push("");
-      for (const note of nonEmptyTexts) {
-        const cleanText = note.text.trim().replace(/\n/g, "\n  ");
-        lines.push(`- ${cleanText}`);
-      }
-      lines.push("");
-    }
-    if (!hasNotes) {
-      lines.push("_No text mistake notes recorded yet._");
-      lines.push("");
-    }
-    return lines.join("\n");
-  }
-};
-
 // src/main.ts
+var LEGACY_BUILTIN_PATHS = {
+  tick: ["M4 13.5 L9.5 19 L20 6"]
+};
+function isUnchangedLegacyShape(sh) {
+  const knownPaths = LEGACY_BUILTIN_PATHS[sh.id];
+  if (!knownPaths) return false;
+  if (sh.type !== "svg-path") return false;
+  if (sh.symbol && sh.symbol.trim() !== "") return false;
+  if (sh.svgCode && sh.svgCode.trim() !== "") return false;
+  if (sh.fill && sh.fill !== "none") return false;
+  const trimmedPath = (sh.path ?? "").trim();
+  return knownPaths.includes(trimmedPath);
+}
 function isPartialSettings(value) {
   return typeof value === "object" && value !== null;
 }
 function isPartialTextStyle(value) {
   return typeof value === "object" && value !== null;
 }
-var PDFMcqAnnotatorPlugin = class extends import_obsidian4.Plugin {
+var PDFMcqAnnotatorPlugin = class extends import_obsidian5.Plugin {
   constructor() {
     super(...arguments);
     this.pluginSettings = deepClone(DEFAULT_SETTINGS);
     this.sessions = /* @__PURE__ */ new Map();
+    this.keydownListeners = /* @__PURE__ */ new Map();
+    this._onVisibilityChange = () => {
+      const doc = activeDocument;
+      if (doc.visibilityState === "hidden") {
+        void this.storage.flushAll();
+      } else {
+        const session = this.getActiveSession();
+        if (session) {
+          void this.storage.checkForExternalChange(session.pdfPath);
+        }
+      }
+    };
+    this._onPageHide = () => {
+      void this.storage.flushAll();
+    };
   }
   async onload() {
     await this.loadSettings();
@@ -2907,7 +4697,7 @@ var PDFMcqAnnotatorPlugin = class extends import_obsidian4.Plugin {
       if (session) {
         session.toggleAnnotationMode();
       } else {
-        new import_obsidian4.Notice("Open a PDF file first to toggle PDF MCQ annotation mode.");
+        new import_obsidian5.Notice("Open a PDF file first to toggle PDF MCQ annotation mode.");
       }
     });
     this.addCommand({
@@ -2916,7 +4706,7 @@ var PDFMcqAnnotatorPlugin = class extends import_obsidian4.Plugin {
       callback: () => {
         const session = this.getActiveSession();
         if (session) session.toggleAnnotationMode();
-        else new import_obsidian4.Notice("No active PDF view found.");
+        else new import_obsidian5.Notice("No active PDF view found.");
       }
     });
     this.addCommand({
@@ -2925,7 +4715,7 @@ var PDFMcqAnnotatorPlugin = class extends import_obsidian4.Plugin {
       callback: () => {
         const session = this.getActiveSession();
         if (session) void session.exportMistakeNotes();
-        else new import_obsidian4.Notice("Open a PDF file first to export mistake notes.");
+        else new import_obsidian5.Notice("Open a PDF file first to export mistake notes.");
       }
     });
     this.addCommand({
@@ -2948,35 +4738,123 @@ var PDFMcqAnnotatorPlugin = class extends import_obsidian4.Plugin {
       this.app.workspace.on("layout-change", () => this.syncPdfLeaves())
     );
     this.registerEvent(
-      this.app.workspace.on("active-leaf-change", () => this.syncPdfLeaves())
+      this.app.workspace.on("active-leaf-change", (leaf) => {
+        for (const [sLeaf, session] of this.sessions.entries()) {
+          if (sLeaf !== leaf) {
+            session.clearCursor();
+          } else {
+            void this.storage.checkForExternalChange(session.pdfPath);
+          }
+        }
+        this.syncPdfLeaves();
+      })
     );
     this.registerEvent(
       this.app.workspace.on("file-open", () => this.syncPdfLeaves())
     );
     this.registerEvent(
       this.app.vault.on("rename", async (file, oldPath) => {
-        if (file.path.toLowerCase().endsWith(".pdf")) {
-          await this.storage.handlePdfRename(oldPath, file.path);
-          for (const [leaf, session] of this.sessions.entries()) {
-            if (session.pdfPath === oldPath) {
-              session.destroy(true);
-              this.sessions.delete(leaf);
-            }
-          }
-          this.syncPdfLeaves();
+        if (!(file instanceof import_obsidian5.TFile) || !file.path.toLowerCase().endsWith(".pdf")) {
+          return;
         }
+        const normalizedOld = (0, import_obsidian5.normalizePath)(oldPath);
+        const res = await this.storage.handlePdfRename(normalizedOld, file.path);
+        if (res.conflict) {
+          new import_obsidian5.Notice(
+            res.error ?? "Rename detected an existing annotation file; both copies were preserved."
+          );
+        } else if (!res.ok) {
+          new import_obsidian5.Notice(
+            `Failed to migrate annotations on rename: ${res.error ?? "unknown error"}`
+          );
+        }
+        for (const [leaf, session] of this.sessions.entries()) {
+          if (session.pdfPath === normalizedOld) {
+            session.destroy(true);
+            this.sessions.delete(leaf);
+          }
+        }
+        this.syncPdfLeaves();
       })
     );
+    this.registerEvent(
+      this.app.workspace.on("quit", (tasks) => {
+        tasks.addPromise(this.storage.flushAll());
+      })
+    );
+    activeDocument.addEventListener("visibilitychange", this._onVisibilityChange);
+    window.addEventListener("pagehide", this._onPageHide);
     this.app.workspace.onLayoutReady(() => {
       this.syncPdfLeaves();
     });
   }
   onunload() {
+    activeDocument.removeEventListener("visibilitychange", this._onVisibilityChange);
+    window.removeEventListener("pagehide", this._onPageHide);
+    for (const [win, handler] of this.keydownListeners.entries()) {
+      win.removeEventListener("keydown", handler, true);
+    }
+    this.keydownListeners.clear();
     for (const [, session] of this.sessions.entries()) {
       session.destroy();
     }
     this.sessions.clear();
     void this.storage.flushAll();
+  }
+  syncWindowKeyListeners() {
+    const neededWindows = /* @__PURE__ */ new Set();
+    for (const [, session] of this.sessions.entries()) {
+      const win = session.containerEl.ownerDocument?.defaultView ?? window;
+      neededWindows.add(win);
+    }
+    for (const [win, handler] of this.keydownListeners.entries()) {
+      if (!neededWindows.has(win)) {
+        win.removeEventListener("keydown", handler, true);
+        this.keydownListeners.delete(win);
+      }
+    }
+    for (const win of neededWindows) {
+      if (!this.keydownListeners.has(win)) {
+        const handler = (e) => this.routeKeyDown(e, win);
+        win.addEventListener("keydown", handler, true);
+        this.keydownListeners.set(win, handler);
+      }
+    }
+  }
+  /**
+   * Routes a keydown event to EXACTLY ONE intended PDF session in the event's window.
+   */
+  routeKeyDown(e, eventWindow) {
+    const targetSession = this.resolveTargetSession(e.target, eventWindow);
+    if (!targetSession) return;
+    targetSession.handleKeyDown(e);
+  }
+  resolveTargetSession(target, eventWindow) {
+    const targetEl = target && typeof target === "object" && "closest" in target && typeof target.closest === "function" ? target : null;
+    if (targetEl) {
+      for (const [, session] of this.sessions.entries()) {
+        if (session.containerEl.contains(targetEl)) {
+          return session;
+        }
+      }
+    }
+    const activeLeaf = this.app.workspace.getMostRecentLeaf();
+    if (activeLeaf) {
+      const activeSession = this.sessions.get(activeLeaf);
+      if (activeSession) {
+        const sessionWin = activeSession.containerEl.ownerDocument?.defaultView ?? window;
+        if (!eventWindow || sessionWin === eventWindow) {
+          return activeSession;
+        }
+      }
+    }
+    for (const [, session] of this.sessions.entries()) {
+      const sessionWin = session.containerEl.ownerDocument?.defaultView ?? window;
+      if (session.cursor.inside && (!eventWindow || sessionWin === eventWindow)) {
+        return session;
+      }
+    }
+    return null;
   }
   async loadSettings() {
     const raw = await this.loadData();
@@ -2991,23 +4869,19 @@ var PDFMcqAnnotatorPlugin = class extends import_obsidian4.Plugin {
       savedStyle
     );
     if (!this.pluginSettings._calligraphicIconsV113) {
-      let migrated = false;
       for (const sh of this.pluginSettings.shapes) {
-        if (sh.id === "tick" || sh.id === "cross" || sh.id === "circle") {
+        if (isUnchangedLegacyShape(sh)) {
           const def = DEFAULT_SHAPES.find((d) => d.id === sh.id);
           if (def) {
             sh.type = def.type;
             sh.path = def.path;
             sh.viewBox = def.viewBox;
             sh.fill = def.fill;
-            migrated = true;
           }
         }
       }
       this.pluginSettings._calligraphicIconsV113 = true;
-      if (migrated) {
-        await this.saveSettings();
-      }
+      await this.saveSettings();
     }
   }
   async saveSettings() {
@@ -3028,11 +4902,12 @@ var PDFMcqAnnotatorPlugin = class extends import_obsidian4.Plugin {
     const openPdfLeaves = /* @__PURE__ */ new Set();
     const pdfLeaves = this.app.workspace.getLeavesOfType("pdf");
     for (const leaf of pdfLeaves) {
-      if (!(leaf.view instanceof import_obsidian4.FileView) || !leaf.view.file) continue;
+      if (!(leaf.view instanceof import_obsidian5.FileView) || !leaf.view.file) continue;
       const file = leaf.view.file;
+      const normalizedFilePath = (0, import_obsidian5.normalizePath)(file.path);
       openPdfLeaves.add(leaf);
       const existing = this.sessions.get(leaf);
-      if (existing && existing.pdfPath === file.path) {
+      if (existing && existing.pdfPath === normalizedFilePath) {
         existing.scanAndMountPages();
         continue;
       }
@@ -3050,6 +4925,7 @@ var PDFMcqAnnotatorPlugin = class extends import_obsidian4.Plugin {
         this.sessions.delete(leaf);
       }
     }
+    this.syncWindowKeyListeners();
   }
   refreshAllSessions() {
     for (const [, session] of this.sessions.entries()) {

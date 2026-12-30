@@ -28,8 +28,9 @@ export class TextInspectorPanel {
 
   show(textObj: TextItem): void {
     this.currentTextObj = textObj;
+    const doc = this.parentEl.ownerDocument ?? activeDocument;
     if (!this.el) {
-      this.el = activeDocument.createElement("div");
+      this.el = doc.createElement("div");
       this.el.className = "pmcq-text-inspector";
       this.el.addEventListener("pointerdown", (e) => e.stopPropagation());
       this.el.addEventListener("click", (e) => e.stopPropagation());
@@ -63,7 +64,7 @@ export class TextInspectorPanel {
 
   render(): void {
     if (!this.el || !this.currentTextObj) return;
-    const doc = activeDocument;
+    const doc = this.parentEl.ownerDocument ?? activeDocument;
     const t = this.currentTextObj;
     this.el.replaceChildren();
 
@@ -261,7 +262,7 @@ export class TextInspectorPanel {
   }
 
   private createSection(labelText: string): HTMLDivElement {
-    const doc = activeDocument;
+    const doc = this.parentEl.ownerDocument ?? activeDocument;
     const sec = doc.createElement("div");
     sec.className = "pmcq-inspector-section";
     const label = doc.createElement("div");
@@ -277,7 +278,7 @@ export class TextInspectorPanel {
     currentValue: string,
     onSelect: (color: string) => void
   ): HTMLDivElement {
-    const doc = activeDocument;
+    const doc = this.parentEl.ownerDocument ?? activeDocument;
     const sec = this.createSection(labelText);
     const row = doc.createElement("div");
     row.className = "pmcq-swatch-row";

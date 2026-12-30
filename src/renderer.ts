@@ -1,5 +1,8 @@
 // ============================================================================
 // Shape, SVG, and Smooth Freehand Stroke Renderer
+// Hardened with strict SVG element/attribute allowlist, local-only fragment
+// reference checks (scoped IDs), no CSS url()/external resources, and
+// ownerDocument/defaultView compatibility for pop-out windows.
 // ============================================================================
 
 import type {
@@ -12,71 +15,209 @@ import type {
 
 export const SVG_NS = "http://www.w3.org/2000/svg";
 
-const BLOCKED_SVG_TAGS = new Set<string>([
-  "script",
-  "foreignobject",
-  "iframe",
-  "object",
-  "embed",
-  "style",
-  "animate",
-  "set",
+const COMMON_ALLOWED_ATTRS = new Set<string>([
+  "id",
+  "class",
+  "fill",
+  "fill-opacity",
+  "fill-rule",
+  "stroke",
+  "stroke-width",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "stroke-miterlimit",
+  "stroke-dasharray",
+  "stroke-dashoffset",
+  "stroke-opacity",
+  "opacity",
+  "transform",
+  "clip-rule",
+  "clip-path",
+  "color",
+  "vector-effect",
+  "display",
+  "visibility",
 ]);
 
-/**
- * Sanitizes custom SVG markup by removing scripts and foreignObject blocks.
- * Attribute-level sanitization (on* handlers, unsafe hrefs) runs during DOM cloning.
- */
-export function sanitizeSvgMarkup(raw: string): string {
-  if (!raw || typeof raw !== "string") return "";
-  return raw
-    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "")
-    .replace(/<foreignObject[\s\S]*?>[\s\S]*?<\/foreignObject>/gi, "")
-    .trim();
+const ALLOWED_SVG_ELEMENTS: Record<string, ReadonlySet<string>> = {
+  svg: new Set(["viewbox", "width", "height", "preserveaspectratio", "xmlns"]),
+  g: new Set([]),
+  path: new Set(["d"]),
+  circle: new Set(["cx", "cy", "r"]),
+  ellipse: new Set(["cx", "cy", "rx", "ry"]),
+  rect: new Set(["x", "y", "width", "height", "rx", "ry"]),
+  line: new Set(["x1", "y1", "x2", "y2"]),
+  polyline: new Set(["points"]),
+  polygon: new Set(["points"]),
+  defs: new Set([]),
+  lineargradient: new Set(["x1", "y1", "x2", "y2", "gradientunits", "gradienttransform", "spreadmethod"]),
+  radialgradient: new Set(["cx", "cy", "r", "fx", "fy", "fr", "gradientunits", "gradienttransform", "spreadmethod"]),
+  stop: new Set(["offset", "stop-color", "stop-opacity"]),
+  clippath: new Set(["clippathunits"]),
+  title: new Set([]),
+  desc: new Set([]),
+};
+
+const PAINT_OR_REF_ATTRS = new Set(["fill", "stroke", "clip-path", "stop-color"]);
+const SAFE_COLOR_VALUE = /^(none|currentcolor|transparent|#[0-9a-f]{3,8}|[a-z]+|(rgb|rgba|hsl|hsla)\([0-9.,%\s/+]+\))$/i;
+const SAFE_LOCAL_URL = /^url\(\s*#([a-zA-Z_][\w-]*)\s*\)$/;
+const SAFE_TRANSFORM = /^(matrix|translate|scale|rotate|skewx|skewy|[\s,0-9.e+-]|\(|\))+$/i;
+const DANGEROUS_XML_DECL = /<!\s*(doctype|entity)\b/i;
+
+let svgIdScopeCounter = 0;
+
+function stripControlCharsAndWhitespace(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code > 32) out += raw[i];
+  }
+  return out;
 }
 
 /**
- * Recursively clones an XML/SVG DOM node into activeDocument while stripping
- * unsafe elements and attributes.
+ * Strips script/foreignObject/XML declarations before parsing.
+ * Strict allowlist enforcement happens during DOM reconstruction.
  */
-function cloneSafeSvgNode(node: Node, doc: Document): Node | null {
+export function sanitizeSvgMarkup(raw: string): string {
+  if (!raw || typeof raw !== "string") return "";
+  if (DANGEROUS_XML_DECL.test(raw)) return "";
+  return raw
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "")
+    .replace(/<foreignObject[\s\S]*?>[\s\S]*?<\/foreignObject>/gi, "")
+    .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, "")
+    .trim();
+}
+
+function collectDefinedIds(node: Element, out: Set<string>): void {
+  const tag = (node.tagName || "").toLowerCase();
+  if (tag in ALLOWED_SVG_ELEMENTS) {
+    const id = node.getAttribute("id");
+    if (id && /^[a-zA-Z_][\w-]*$/.test(id)) {
+      out.add(id);
+    }
+    for (const child of Array.from(node.children)) {
+      collectDefinedIds(child, out);
+    }
+  }
+}
+
+function isSafePaintOrRefValue(
+  attrName: string,
+  rawVal: string,
+  definedIds: Set<string>,
+  scopePrefix: string
+): { safe: boolean; value: string } {
+  const trimmed = rawVal.trim();
+  const compactLower = stripControlCharsAndWhitespace(trimmed).toLowerCase();
+
+  if (compactLower.includes("javascript:") || compactLower.includes("vbscript:") || compactLower.includes("data:") || compactLower.includes("expression(")) {
+    return { safe: false, value: "" };
+  }
+
+  const urlMatch = trimmed.match(SAFE_LOCAL_URL);
+  if (urlMatch) {
+    if (attrName === "stop-color") return { safe: false, value: "" };
+    const refId = urlMatch[1];
+    if (!definedIds.has(refId)) return { safe: false, value: "" };
+    return { safe: true, value: `url(#${scopePrefix}${refId})` };
+  }
+
+  if (compactLower.includes("url(") || compactLower.includes("@import")) {
+    return { safe: false, value: "" };
+  }
+
+  if (attrName === "clip-path") {
+    return trimmed.toLowerCase() === "none"
+      ? { safe: true, value: "none" }
+      : { safe: false, value: "" };
+  }
+
+  if (SAFE_COLOR_VALUE.test(trimmed)) {
+    return { safe: true, value: trimmed };
+  }
+  return { safe: false, value: "" };
+}
+
+function cloneSafeSvgNode(
+  node: Node,
+  doc: Document,
+  definedIds: Set<string>,
+  scopePrefix: string
+): Node | null {
   if (node.nodeType === 3) {
     return doc.createTextNode(node.textContent ?? "");
   }
-  if (node.nodeType !== 1 || !(node instanceof Element)) return null;
+  if (node.nodeType !== 1) return null;
 
-  const tagName = (node.tagName || "").toLowerCase();
-  if (BLOCKED_SVG_TAGS.has(tagName)) return null;
+  const srcEl = node as Element;
+  const tagName = (srcEl.tagName || "").toLowerCase();
+  const tagAllowedAttrs = ALLOWED_SVG_ELEMENTS[tagName];
+  if (!tagAllowedAttrs) return null;
 
-  const el = doc.createElementNS(SVG_NS, node.tagName);
-  for (const attr of Array.from(node.attributes)) {
+  const el = doc.createElementNS(SVG_NS, tagName === "lineargradient"
+    ? "linearGradient"
+    : tagName === "radialgradient"
+    ? "radialGradient"
+    : tagName === "clippath"
+    ? "clipPath"
+    : tagName);
+
+  for (const attr of Array.from(srcEl.attributes)) {
     const name = attr.name.toLowerCase();
-    const rawVal = attr.value || "";
-    let val = "";
-    for (let i = 0; i < rawVal.length; i++) {
-      const code = rawVal.charCodeAt(i);
-      if (code > 32) val += rawVal[i];
+    if (name.startsWith("on") || name === "style" || name === "href" || name === "xlink:href" || name === "src") {
+      continue;
     }
-    val = val.toLowerCase();
-    if (name.startsWith("on")) continue;
+    if (!COMMON_ALLOWED_ATTRS.has(name) && !tagAllowedAttrs.has(name)) {
+      continue;
+    }
+
+    if (name === "id") {
+      const id = attr.value.trim();
+      if (/^[a-zA-Z_][\w-]*$/.test(id) && definedIds.has(id)) {
+        el.setAttribute("id", `${scopePrefix}${id}`);
+      }
+      continue;
+    }
+
+    if (name === "transform" || name === "gradienttransform") {
+      if (!SAFE_TRANSFORM.test(attr.value)) continue;
+      el.setAttribute(attr.name, attr.value);
+      continue;
+    }
+
+    if (PAINT_OR_REF_ATTRS.has(name)) {
+      const checked = isSafePaintOrRefValue(name, attr.value, definedIds, scopePrefix);
+      if (!checked.safe) continue;
+      el.setAttribute(name, checked.value);
+      continue;
+    }
+
+    // Reject any url(...) / remote scheme sneaking into other attributes
+    const compact = stripControlCharsAndWhitespace(attr.value).toLowerCase();
     if (
-      (name === "href" || name === "xlink:href" || name === "src") &&
-      !val.startsWith("#") &&
-      (val.startsWith("javascript:") || val.startsWith("vbscript:") || val.startsWith("data:"))
+      compact.includes("url(") ||
+      compact.includes("http://") ||
+      compact.includes("https://") ||
+      compact.includes("data:") ||
+      compact.includes("javascript:") ||
+      compact.includes("vbscript:")
     ) {
       continue;
     }
+
     el.setAttribute(attr.name, attr.value);
   }
-  for (const child of Array.from(node.childNodes)) {
-    const safeChild = cloneSafeSvgNode(child, doc);
+
+  for (const child of Array.from(srcEl.childNodes)) {
+    const safeChild = cloneSafeSvgNode(child, doc, definedIds, scopePrefix);
     if (safeChild) el.appendChild(safeChild);
   }
   return el;
 }
 
 /**
- * Safely parses SVG markup using DOMParser without writing innerHTML.
+ * Safely parses SVG markup using ownerDocument/defaultView DOMParser and strict allowlisting.
  */
 function parseSafeSvgElement(raw: string, doc: Document): SVGSVGElement | null {
   const safe = sanitizeSvgMarkup(raw);
@@ -84,24 +225,35 @@ function parseSafeSvgElement(raw: string, doc: Document): SVGSVGElement | null {
   const wrapped = safe.toLowerCase().startsWith("<svg")
     ? safe
     : `<svg xmlns="${SVG_NS}">${safe}</svg>`;
-  const parser = new DOMParser();
+
+  const ParserCtor = doc.defaultView?.DOMParser ?? DOMParser;
+  const parser = new ParserCtor();
   const parsed = parser.parseFromString(wrapped, "image/svg+xml");
   if (parsed.querySelector("parsererror")) return null;
+
   const root = parsed.documentElement;
-  if (!root || root.tagName.toLowerCase() !== "svg") return null;
-  const cloned = cloneSafeSvgNode(root, doc);
-  return cloned instanceof SVGSVGElement ? cloned : null;
+  if (!root || (root.tagName || "").toLowerCase() !== "svg") return null;
+
+  const definedIds = new Set<string>();
+  collectDefinedIds(root, definedIds);
+  const scopePrefix = `pmcq_s${++svgIdScopeCounter}_`;
+
+  const cloned = cloneSafeSvgNode(root, doc, definedIds, scopePrefix);
+  if (!cloned || cloned.nodeType !== 1) return null;
+  const tag = (cloned as Element).tagName.toLowerCase();
+  return tag === "svg" ? (cloned as SVGSVGElement) : null;
 }
 
 /**
  * Renders a shape (svg-path, svg-code, or symbol) into a target container element.
+ * Uses container.ownerDocument for pop-out window safety.
  */
 export function renderShapeInto(
   container: HTMLElement,
   shape: Partial<ShapeDef> & Pick<ShapeSnapshot, "type">,
   overrides: ShapeRenderOverrides = {}
 ): void {
-  const doc = activeDocument;
+  const doc = container.ownerDocument ?? activeDocument;
   container.replaceChildren();
   const color = overrides.color ?? shape.color ?? "#22c55e";
   const strokeWidth = overrides.strokeWidth ?? shape.strokeWidth ?? 3;

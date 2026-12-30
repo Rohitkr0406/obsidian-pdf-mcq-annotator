@@ -2,6 +2,9 @@
 // PDF View Session Manager
 // Compact icon-only toolbar, collapsible mode-colored floating pill,
 // auto-remembered Excalidraw textbox styles, cursor stamping, and freehand ink.
+// Hardened for strict pointer/keyboard ownership, pop-out windows, grouped
+// per-page undo/redo, live-edit preservation, incremental ink updates,
+// truthful save states, conflict/corruption recovery, and safe export.
 // ============================================================================
 
 import { Notice, TFile, WorkspaceLeaf, normalizePath } from "obsidian";
@@ -13,19 +16,29 @@ import {
   matchesKeyEvent,
 } from "./constants";
 import {
+  ConflictResolutionModal,
+  CorruptSidecarModal,
+  ExportConflictModal,
+  type ExportConflictChoice,
+} from "./modals";
+import {
   SVG_NS,
   buildSmoothPath,
   hitTestStroke,
   renderShapeInto,
 } from "./renderer";
+import { hasExportMarkers, replaceMarkedExportSection } from "./storage";
 import { TextInspectorPanel } from "./textInspector";
 import type PDFMcqAnnotatorPlugin from "./main";
 import type {
   AnnotationDoc,
   CursorState,
+  DocumentStateEvent,
   DrawingState,
+  HistoryEntry,
   PageAnnotations,
   PageOverlayEntry,
+  SaveStatus,
   SelectionState,
   ShapeDef,
   StampItem,
@@ -41,7 +54,6 @@ interface SvgIconDescriptor {
   nodes: Array<[string, Record<string, string>]>;
 }
 
-// Crisp 24x24 Lucide-style icons built as safe SVG node descriptors (zero innerHTML)
 export const TOOL_ICON_DEFS: Record<string, SvgIconDescriptor> = {
   power: {
     strokeWidth: "2.2",
@@ -110,9 +122,11 @@ export const TOOL_ICON_DEFS: Record<string, SvgIconDescriptor> = {
   },
 };
 
-export function createToolIconSvg(iconName: string): SVGSVGElement {
+export function createToolIconSvg(
+  iconName: string,
+  doc: Document = activeDocument
+): SVGSVGElement {
   const def = TOOL_ICON_DEFS[iconName] ?? TOOL_ICON_DEFS.select;
-  const doc = activeDocument;
   const svg = doc.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("fill", "none");
@@ -139,6 +153,8 @@ export const MODE_COLORS: Record<"off" | "select" | "pen" | "highlighter" | "era
   text: "#7c3aed",
 };
 
+const STYLE_UNDO_GROUP_MS = 500;
+
 interface CollapsedVisuals {
   bg: string;
   iconName: string | null;
@@ -148,7 +164,15 @@ interface CollapsedVisuals {
 }
 
 function getEventElement(target: EventTarget | null): Element | null {
-  return target instanceof Element ? target : null;
+  if (!target || typeof target !== "object") return null;
+  return "closest" in target && typeof target.closest === "function"
+    ? (target as Element)
+    : null;
+}
+
+function clonePage(page: PageAnnotations | undefined): PageAnnotations | null {
+  if (!page) return null;
+  return deepClone(page);
 }
 
 function copyTextStyleFields(source: Partial<TextStyle>, target: TextStyle): void {
@@ -188,11 +212,20 @@ export class PdfAnnotationSession {
   public cursor: CursorState = { pageNum: null, nx: 0.5, ny: 0.5, inside: false };
   public selected: SelectionState | null = null;
 
-  private undoStack: Array<Record<string, PageAnnotations>> = [];
-  private redoStack: Array<Record<string, PageAnnotations>> = [];
+  private undoStack: HistoryEntry[] = [];
+  private redoStack: HistoryEntry[] = [];
   private readonly maxHistory = 60;
+  private editingTextPage: string | null = null;
+  private editingTextId: string | null = null;
+  private editingBeforePage: PageAnnotations | null = null;
+  private styleGroupPage: string | null = null;
+  private styleGroupTextId: string | null = null;
+  private styleGroupBeforePage: PageAnnotations | null = null;
+  private styleGroupTimer: number | null = null;
+
   private drawingState: DrawingState | null = null;
   private readonly pageOverlays = new Map<string, PageOverlayEntry>();
+  private cleanupActiveGesture: (() => void) | null = null;
 
   public toolbarEl: HTMLDivElement | null = null;
   private saveDotEl: HTMLSpanElement | null = null;
@@ -200,20 +233,24 @@ export class PdfAnnotationSession {
   public readonly inspector: TextInspectorPanel;
 
   private readonly _onPointerMoveGlobal: (e: PointerEvent) => void;
-  private readonly _onKeyDown: (e: KeyboardEvent) => void;
+  private readonly _onPointerLeaveContainer: () => void;
+  private readonly _onWindowBlur: () => void;
   private readonly _onContainerPointerDown: (e: PointerEvent) => void;
   private _mutationObserver: MutationObserver | null = null;
+  private _unsubscribeStorage: (() => void) | null = null;
   private _destroyed = false;
   private _scanning = false;
+  private _notifiedCorrupt = false;
+  private _notifiedConflict = false;
 
   constructor(plugin: PDFMcqAnnotatorPlugin, leaf: WorkspaceLeaf, file: TFile) {
     this.plugin = plugin;
     this.leaf = leaf;
     this.file = file;
-    this.pdfPath = file.path;
+    this.pdfPath = normalizePath(file.path);
     this.containerEl = leaf.view.containerEl;
 
-    const computedPos = window.getComputedStyle(this.containerEl).position;
+    const computedPos = this.getWin().getComputedStyle(this.containerEl).position;
     if (!computedPos || computedPos === "static") {
       this.containerEl.classList.add("pmcq-rel-container");
     }
@@ -229,33 +266,71 @@ export class PdfAnnotationSession {
     });
 
     this._onPointerMoveGlobal = (e: PointerEvent) => this.handleGlobalPointerMove(e);
-    this._onKeyDown = (e: KeyboardEvent) => this.handleKeyDown(e);
+    this._onPointerLeaveContainer = () => this.clearCursor();
+    this._onWindowBlur = () => {
+      this.clearCursor();
+      this.cancelActiveGesture();
+    };
     this._onContainerPointerDown = (e: PointerEvent) => this.handleContainerPointerDown(e);
+  }
+
+  private getDoc(): Document {
+    return this.containerEl.ownerDocument ?? activeDocument;
+  }
+
+  private getWin(): Window {
+    return this.getDoc().defaultView ?? window;
   }
 
   async init(): Promise<void> {
     this.doc = await this.plugin.storage.load(this.pdfPath);
     if (this._destroyed) return;
 
+    this._unsubscribeStorage = this.plugin.storage.onStateChange((event) => {
+      this.handleStorageStateEvent(event);
+    });
+
     this.buildToolbar();
     this.attachObservers();
     this.scanAndMountPages();
     this.syncModeVisuals();
+    this.updateSaveIndicator(
+      this.plugin.storage.getStatus(this.pdfPath),
+      this.plugin.storage.getLastError(this.pdfPath)
+    );
+
+    if (this.plugin.storage.isCorrupt(this.pdfPath) && !this._notifiedCorrupt) {
+      this._notifiedCorrupt = true;
+      new Notice(
+        "Annotation file could not be loaded and is protected as read-only. Click the red ring icon on the toolbar for recovery options."
+      );
+    }
 
     this.containerEl.addEventListener("pointermove", this._onPointerMoveGlobal, true);
+    this.containerEl.addEventListener("pointerleave", this._onPointerLeaveContainer, false);
     this.containerEl.addEventListener("pointerdown", this._onContainerPointerDown, false);
-    window.addEventListener("keydown", this._onKeyDown, true);
+    this.getWin().addEventListener("blur", this._onWindowBlur, false);
   }
 
   destroy(skipSave = false): void {
     this._destroyed = true;
-    if (!skipSave && this.doc) {
+    this.flushStyleUndoGroup();
+    this.cancelActiveGesture();
+
+    if (this._unsubscribeStorage) {
+      this._unsubscribeStorage();
+      this._unsubscribeStorage = null;
+    }
+
+    // Only write when dirty; read-only open/close never overwrites synced data.
+    if (!skipSave && this.doc && this.plugin.storage.isDirty(this.pdfPath)) {
       void this.plugin.storage.saveNow(this.pdfPath, this.doc);
     }
 
     this.containerEl.removeEventListener("pointermove", this._onPointerMoveGlobal, true);
+    this.containerEl.removeEventListener("pointerleave", this._onPointerLeaveContainer, false);
     this.containerEl.removeEventListener("pointerdown", this._onContainerPointerDown, false);
-    window.removeEventListener("keydown", this._onKeyDown, true);
+    this.getWin().removeEventListener("blur", this._onWindowBlur, false);
 
     if (this._mutationObserver) {
       this._mutationObserver.disconnect();
@@ -277,17 +352,159 @@ export class PdfAnnotationSession {
     this.inspector.destroy();
   }
 
+  clearCursor(): void {
+    this.cursor.inside = false;
+    this.cursor.pageNum = null;
+  }
+
+  private cancelActiveGesture(): void {
+    if (this.cleanupActiveGesture) {
+      const fn = this.cleanupActiveGesture;
+      this.cleanupActiveGesture = null;
+      fn();
+    }
+    if (this.drawingState) {
+      const wasDraw = this.drawingState.mode === "draw";
+      const erasedAny = this.drawingState.mode === "erase" && this.drawingState.erasedAny;
+      this.drawingState = null;
+      if (wasDraw || erasedAny) {
+        this.persist();
+      }
+    }
+  }
+
+  private handleStorageStateEvent(event: DocumentStateEvent): void {
+    if (this._destroyed || event.pdfPath !== this.pdfPath) return;
+
+    if (event.reloaded) {
+      void this.reloadFromStorageCache();
+    }
+
+    this.updateSaveIndicator(event.status, event.error);
+
+    if (event.status === "corrupt" && !this._notifiedCorrupt) {
+      this._notifiedCorrupt = true;
+      new Notice(
+        event.error ??
+          "Annotation file could not be loaded and is protected as read-only."
+      );
+    } else if (event.status === "conflict" && !this._notifiedConflict) {
+      this._notifiedConflict = true;
+      new Notice(
+        "Annotation sync conflict detected. Click the purple dot on the toolbar to resolve without losing edits."
+      );
+    } else if (event.status === "saved") {
+      this._notifiedConflict = false;
+      if (!this.plugin.storage.isCorrupt(this.pdfPath)) {
+        this._notifiedCorrupt = false;
+      }
+    }
+  }
+
+  private async reloadFromStorageCache(): Promise<void> {
+    if (this._destroyed) return;
+    const latest = await this.plugin.storage.load(this.pdfPath);
+    if (this._destroyed) return;
+    if (this.doc !== latest) {
+      this.doc = latest;
+      this.clearSelection();
+      this.undoStack = [];
+      this.redoStack = [];
+      this.renderAllPages();
+    }
+  }
+
+  private updateSaveIndicator(status: SaveStatus, error?: string): void {
+    if (!this.saveDotEl) return;
+    this.saveDotEl.classList.remove(
+      "pmcq-saving",
+      "pmcq-dirty",
+      "pmcq-error",
+      "pmcq-conflict",
+      "pmcq-corrupt"
+    );
+    switch (status) {
+      case "dirty":
+        this.saveDotEl.classList.add("pmcq-dirty");
+        this.saveDotEl.title = "Unsaved changes…";
+        break;
+      case "saving":
+        this.saveDotEl.classList.add("pmcq-saving");
+        this.saveDotEl.title = "Saving…";
+        break;
+      case "error":
+        this.saveDotEl.classList.add("pmcq-error");
+        this.saveDotEl.title = `${error ?? "Save failed"} · Click to retry`;
+        break;
+      case "conflict":
+        this.saveDotEl.classList.add("pmcq-conflict");
+        this.saveDotEl.title = `${error ?? "Sync conflict"} · Click to resolve`;
+        break;
+      case "corrupt":
+        this.saveDotEl.classList.add("pmcq-corrupt");
+        this.saveDotEl.title = `${error ?? "Corrupt sidecar (read-only)"} · Click for recovery`;
+        break;
+      default:
+        this.saveDotEl.title = "Saved ✓";
+        break;
+    }
+  }
+
+  private handleSaveDotClick(): void {
+    const status = this.plugin.storage.getStatus(this.pdfPath);
+    if (status === "error") {
+      void this.plugin.storage.retrySave(this.pdfPath).then((ok) => {
+        new Notice(ok ? "Annotations saved successfully." : "Save retry failed. See console.");
+      });
+      return;
+    }
+    if (status === "conflict") {
+      const conflict = this.plugin.storage.getConflict(this.pdfPath);
+      if (!conflict) return;
+      new ConflictResolutionModal(this.plugin.app, this.pdfPath, conflict, (choice) => {
+        void this.plugin.storage.resolveConflict(this.pdfPath, choice).then((res) => {
+          if (!res.ok) {
+            new Notice(res.error ?? "Failed to resolve conflict.");
+            return;
+          }
+          new Notice(
+            res.backupPath
+              ? `Conflict resolved. Backup saved to: ${res.backupPath}`
+              : "Conflict resolved."
+          );
+        });
+      }).open();
+      return;
+    }
+    if (status === "corrupt") {
+      const reason = this.plugin.storage.getLastError(this.pdfPath) ?? "Unreadable sidecar file.";
+      new CorruptSidecarModal(this.plugin.app, this.pdfPath, reason, () => {
+        void this.plugin.storage.backupAndResetCorrupt(this.pdfPath).then((res) => {
+          if (!res.ok) {
+            new Notice(`Recovery failed: ${res.error ?? "unknown error"}`);
+            return;
+          }
+          new Notice(
+            res.backupPath
+              ? `Original file backed up to: ${res.backupPath}`
+              : "Annotation state reset."
+          );
+        });
+      }).open();
+    }
+  }
+
   // --------------------------------------------------------------------------
   // Page Discovery & Overlay Mounting
   // --------------------------------------------------------------------------
 
   private attachObservers(): void {
-    this._mutationObserver = new MutationObserver((mutations) => {
+    this._mutationObserver = new MutationObserver((mutations: MutationRecord[]) => {
       if (this._destroyed) return;
       const relevant =
         !mutations ||
         mutations.some((m) => {
-          const t = m.target instanceof Element ? m.target : null;
+          const t = getEventElement(m.target);
           if (
             t &&
             (t.closest(".pmcq-page-overlay") ||
@@ -343,7 +560,9 @@ export class PdfAnnotationSession {
   }
 
   private mountPageOverlay(pageEl: HTMLElement, pageNum: string): void {
-    const pos = window.getComputedStyle(pageEl).position;
+    const doc = this.getDoc();
+    const win = this.getWin();
+    const pos = win.getComputedStyle(pageEl).position;
     if (!pos || pos === "static") {
       pageEl.classList.add("pmcq-rel-container");
     }
@@ -351,18 +570,29 @@ export class PdfAnnotationSession {
     const stale = pageEl.querySelectorAll(".pmcq-page-overlay");
     stale.forEach((el) => el.remove());
 
-    const overlayEl = activeDocument.createElement("div");
+    const overlayEl = doc.createElement("div");
     overlayEl.className = "pmcq-page-overlay";
     overlayEl.dataset.pmcqPage = String(pageNum);
 
-    const svgEl = activeDocument.createElementNS(SVG_NS, "svg");
+    const svgEl = doc.createElementNS(SVG_NS, "svg");
     svgEl.classList.add("pmcq-ink-layer");
     overlayEl.appendChild(svgEl);
 
-    overlayEl.addEventListener("pointerdown", (e) => this.handleOverlayPointerDown(e, pageNum, overlayEl));
-    overlayEl.addEventListener("pointermove", (e) => this.handleOverlayPointerMove(e, pageNum, overlayEl));
-    overlayEl.addEventListener("pointerup", (e) => this.handleOverlayPointerUp(e, pageNum, overlayEl));
-    overlayEl.addEventListener("pointercancel", (e) => this.handleOverlayPointerUp(e, pageNum, overlayEl));
+    overlayEl.addEventListener("pointerdown", (e) =>
+      this.handleOverlayPointerDown(e, pageNum, overlayEl)
+    );
+    overlayEl.addEventListener("pointermove", (e) =>
+      this.handleOverlayPointerMove(e, pageNum, overlayEl)
+    );
+    overlayEl.addEventListener("pointerup", (e) =>
+      this.handleOverlayPointerUp(e, pageNum, overlayEl)
+    );
+    overlayEl.addEventListener("pointercancel", (e) =>
+      this.handleOverlayPointerUp(e, pageNum, overlayEl)
+    );
+    overlayEl.addEventListener("lostpointercapture", (e) =>
+      this.handleOverlayLostCapture(e, pageNum)
+    );
 
     const resizeObserver = new ResizeObserver(() => {
       if (!this._destroyed) {
@@ -378,11 +608,9 @@ export class PdfAnnotationSession {
   }
 
   // --------------------------------------------------------------------------
-  // Document Data Helpers & Undo/Redo
+  // Document Data Helpers & Per-Page Grouped Undo/Redo
   // --------------------------------------------------------------------------
 
-  private getPageData(pageNum: string, create: true): PageAnnotations;
-  private getPageData(pageNum: string, create?: false): PageAnnotations;
   private getPageData(pageNum: string, create = false): PageAnnotations {
     const key = String(pageNum);
     if (!this.doc) {
@@ -394,48 +622,88 @@ export class PdfAnnotationSession {
     return this.doc.pages[key] ?? { stamps: [], texts: [], strokes: [] };
   }
 
-  private pushHistory(): void {
+  private pushPageHistory(pageNum: string, beforeSnapshot?: PageAnnotations | null): void {
     if (!this.doc) return;
-    this.undoStack.push(deepClone(this.doc.pages));
+    const key = String(pageNum);
+    const before = beforeSnapshot !== undefined ? beforeSnapshot : clonePage(this.doc.pages[key]);
+    this.undoStack.push({ kind: "page", pages: { [key]: before } });
     if (this.undoStack.length > this.maxHistory) {
       this.undoStack.shift();
     }
     this.redoStack = [];
   }
 
+  private applyHistoryEntry(entry: HistoryEntry): HistoryEntry {
+    const inverse: Record<string, PageAnnotations | null> = {};
+    if (!this.doc) return { kind: entry.kind, pages: inverse };
+    for (const [pageNum, snapshot] of Object.entries(entry.pages)) {
+      inverse[pageNum] = clonePage(this.doc.pages[pageNum]);
+      if (snapshot === null) {
+        delete this.doc.pages[pageNum];
+      } else {
+        this.doc.pages[pageNum] = deepClone(snapshot);
+      }
+    }
+    return { kind: entry.kind, pages: inverse };
+  }
+
+  private flushStyleUndoGroup(): void {
+    if (this.styleGroupTimer !== null) {
+      this.getWin().clearTimeout(this.styleGroupTimer);
+      this.styleGroupTimer = null;
+    }
+    if (this.styleGroupPage && this.styleGroupBeforePage !== null) {
+      const pageKey = this.styleGroupPage;
+      const before = this.styleGroupBeforePage;
+      this.styleGroupPage = null;
+      this.styleGroupTextId = null;
+      this.styleGroupBeforePage = null;
+      this.pushPageHistory(pageKey, before);
+    } else {
+      this.styleGroupPage = null;
+      this.styleGroupTextId = null;
+      this.styleGroupBeforePage = null;
+    }
+  }
+
   undo(): void {
-    if (!this.doc || this.undoStack.length === 0) return;
-    const prev = this.undoStack.pop();
-    if (!prev) return;
-    this.redoStack.push(deepClone(this.doc.pages));
-    this.doc.pages = prev;
+    if (!this.doc) return;
+    this.flushStyleUndoGroup();
+    if (this.undoStack.length === 0) return;
+    const entry = this.undoStack.pop();
+    if (!entry) return;
+    const inverse = this.applyHistoryEntry(entry);
+    this.redoStack.push(inverse);
     this.clearSelection();
-    this.renderAllPages();
+    for (const pageNum of Object.keys(entry.pages)) {
+      this.renderPage(pageNum);
+    }
+    this.updateStatsBadge();
     this.persist();
   }
 
   redo(): void {
-    if (!this.doc || this.redoStack.length === 0) return;
-    const next = this.redoStack.pop();
-    if (!next) return;
-    this.undoStack.push(deepClone(this.doc.pages));
-    this.doc.pages = next;
+    if (!this.doc) return;
+    this.flushStyleUndoGroup();
+    if (this.redoStack.length === 0) return;
+    const entry = this.redoStack.pop();
+    if (!entry) return;
+    const inverse = this.applyHistoryEntry(entry);
+    this.undoStack.push(inverse);
     this.clearSelection();
-    this.renderAllPages();
+    for (const pageNum of Object.keys(entry.pages)) {
+      this.renderPage(pageNum);
+    }
+    this.updateStatsBadge();
     this.persist();
   }
 
   private persist(): void {
     if (!this.doc) return;
     this.updateStatsBadge();
-    if (this.saveDotEl) {
-      this.saveDotEl.classList.add("pmcq-saving");
-      this.saveDotEl.title = "Saving…";
-    }
-    this.plugin.storage.scheduleSave(this.pdfPath, this.doc, () => {
-      if (!this._destroyed && this.saveDotEl) {
-        this.saveDotEl.classList.remove("pmcq-saving");
-        this.saveDotEl.title = "Saved ✓";
+    this.plugin.storage.scheduleSave(this.pdfPath, this.doc, (status, error) => {
+      if (!this._destroyed) {
+        this.updateSaveIndicator(status, error);
       }
     });
   }
@@ -447,6 +715,7 @@ export class PdfAnnotationSession {
   setAnnotationMode(enabled: boolean): void {
     this.annotationMode = Boolean(enabled);
     if (!this.annotationMode) {
+      this.cancelActiveGesture();
       this.clearSelection();
     }
     this.syncModeVisuals();
@@ -462,6 +731,7 @@ export class PdfAnnotationSession {
   }
 
   setActiveTool(tool: ToolId, stampShapeId: string | null = null): void {
+    this.cancelActiveGesture();
     this.activeTool = tool;
     this.activeStampShapeId = tool === "stamp" ? stampShapeId : null;
     if (tool !== "select" && tool !== "text") {
@@ -513,14 +783,14 @@ export class PdfAnnotationSession {
   }
 
   // --------------------------------------------------------------------------
-  // Cursor Tracking & Keyboard Shortcuts
+  // Cursor Tracking & Routed Keyboard Shortcuts
   // --------------------------------------------------------------------------
 
   private handleGlobalPointerMove(e: PointerEvent): void {
     const target = getEventElement(e.target);
     const pageEl = target ? target.closest(".page[data-page-number]") : null;
     if (!pageEl || !this.containerEl.contains(pageEl)) {
-      this.cursor.inside = false;
+      this.clearCursor();
       return;
     }
     const rect = pageEl.getBoundingClientRect();
@@ -532,60 +802,64 @@ export class PdfAnnotationSession {
     this.cursor.inside = true;
   }
 
-  private isThisLeafActive(): boolean {
-    const activeLeaf = this.plugin.app.workspace.getMostRecentLeaf();
-    if (activeLeaf && activeLeaf === this.leaf) return true;
-    return this.cursor.inside;
-  }
+  /**
+   * Handles a keyboard event routed exclusively to this session by the plugin.
+   */
+  handleKeyDown(e: KeyboardEvent): boolean {
+    if (this._destroyed || !this.annotationMode) return false;
+    if (e.isComposing || e.key === "Process") return false;
 
-  handleKeyDown(e: KeyboardEvent): void {
-    if (this._destroyed || !this.annotationMode) return;
-    if (!this.isThisLeafActive()) return;
+    const targetEl = getEventElement(e.target);
+    const inThisEditable =
+      targetEl &&
+      this.containerEl.contains(targetEl) &&
+      targetEl.closest(".pmcq-textbox-content");
 
     if (isEditableTarget(e.target)) {
-      if (e.key === "Escape") {
-        const targetEl = e.target instanceof HTMLElement ? e.target : null;
-        const editable = targetEl?.closest<HTMLElement>(".pmcq-textbox-content") ?? null;
-        if (editable) {
-          e.preventDefault();
-          e.stopPropagation();
-          editable.dataset.pmcqEscape = "1";
-          editable.blur();
-          this.clearSelection();
-        } else if (targetEl) {
-          targetEl.blur();
-        }
+      if (e.key === "Escape" && inThisEditable && inThisEditable instanceof HTMLElement) {
+        e.preventDefault();
+        e.stopPropagation();
+        inThisEditable.dataset.pmcqEscape = "1";
+        inThisEditable.blur();
+        this.clearSelection();
+        return true;
       }
-      return;
+      return false;
     }
 
+    // Undo / redo (allow autorepeat)
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {
       const k = (e.key || "").toLowerCase();
       if (k === "z" && !e.shiftKey) {
         e.preventDefault();
         e.stopPropagation();
         this.undo();
-        return;
+        return true;
       }
       if (k === "y" || (k === "z" && e.shiftKey)) {
         e.preventDefault();
         e.stopPropagation();
         this.redo();
-        return;
+        return true;
       }
+      return false;
     }
 
+    // Ignore held-key autorepeat for placement & tool switching
+    if (e.repeat) return false;
+
     if (e.key === "Escape") {
+      this.cancelActiveGesture();
       this.clearSelection();
       this.setActiveTool("select");
-      return;
+      return true;
     }
 
     if ((e.key === "Delete" || e.key === "Backspace") && this.selected) {
       e.preventDefault();
       e.stopPropagation();
       this.deleteSelected();
-      return;
+      return true;
     }
 
     const settings = this.plugin.pluginSettings;
@@ -605,7 +879,7 @@ export class PdfAnnotationSession {
             new Notice("Move cursor over a PDF page to place a mark.");
           }
         }
-        return;
+        return true;
       }
     }
 
@@ -621,23 +895,31 @@ export class PdfAnnotationSession {
       } else {
         new Notice("Move cursor over a PDF page to add a textbox.");
       }
-      return;
+      return true;
     }
 
     // 3. Tool switching hotkeys
     if (settings.selectKey && matchesKeyEvent(e, settings.selectKey)) {
       e.preventDefault();
       this.setActiveTool("select");
-    } else if (settings.penKey && matchesKeyEvent(e, settings.penKey)) {
+      return true;
+    }
+    if (settings.penKey && matchesKeyEvent(e, settings.penKey)) {
       e.preventDefault();
       this.setActiveTool("pen");
-    } else if (settings.highlighterKey && matchesKeyEvent(e, settings.highlighterKey)) {
+      return true;
+    }
+    if (settings.highlighterKey && matchesKeyEvent(e, settings.highlighterKey)) {
       e.preventDefault();
       this.setActiveTool("highlighter");
-    } else if (settings.eraserKey && matchesKeyEvent(e, settings.eraserKey)) {
+      return true;
+    }
+    if (settings.eraserKey && matchesKeyEvent(e, settings.eraserKey)) {
       e.preventDefault();
       this.setActiveTool("eraser");
+      return true;
     }
+    return false;
   }
 
   private getFirstVisiblePageNum(): string | null {
@@ -661,14 +943,24 @@ export class PdfAnnotationSession {
   // Adding Stamps, Textboxes, and Strokes
   // --------------------------------------------------------------------------
 
-  addStamp(pageNum: string, nx: number, ny: number, shape: ShapeDef): StampItem {
-    this.pushHistory();
+  private guardWritable(): boolean {
+    if (this.plugin.storage.isCorrupt(this.pdfPath)) {
+      new Notice("Annotations are read-only because the sidecar file could not be validated.");
+      return false;
+    }
+    return true;
+  }
+
+  addStamp(pageNum: string, nx: number, ny: number, shape: ShapeDef): StampItem | null {
+    if (!this.guardWritable()) return null;
+    this.flushStyleUndoGroup();
+    this.pushPageHistory(pageNum);
     const page = this.getPageData(pageNum, true);
     const stamp: StampItem = {
       id: generateId("st"),
       shapeId: shape.id,
-      x: nx,
-      y: ny,
+      x: Math.max(0.01, Math.min(0.99, nx)),
+      y: Math.max(0.01, Math.min(0.99, ny)),
       size: shape.size || 28,
       color: shape.color || "#22c55e",
       strokeWidth: shape.strokeWidth ?? 3,
@@ -689,12 +981,14 @@ export class PdfAnnotationSession {
     return stamp;
   }
 
-  addTextbox(pageNum: string, nx: number, ny: number, autoFocus = true): TextItem {
-    this.pushHistory();
+  addTextbox(pageNum: string, nx: number, ny: number, autoFocus = true): TextItem | null {
+    if (!this.guardWritable()) return null;
+    this.flushStyleUndoGroup();
+    this.pushPageHistory(pageNum);
     const page = this.getPageData(pageNum, true);
     const def = this.plugin.pluginSettings.defaultTextStyle;
     const boxWidth = def.width ?? 0.28;
-    const clampedX = Math.max(0.02, Math.min(0.96 - boxWidth, nx));
+    const clampedX = Math.max(0.02, Math.min(0.98 - boxWidth, nx));
     const clampedY = Math.max(0.02, Math.min(0.92, ny));
 
     const textObj: TextItem = {
@@ -732,7 +1026,7 @@ export class PdfAnnotationSession {
           `[data-pmcq-text-id="${textObj.id}"]`
         );
         if (boxEl) {
-          this.enterTextEditMode(boxEl);
+          this.enterTextEditMode(boxEl, pageNum, textObj);
         }
       }
     }
@@ -740,7 +1034,7 @@ export class PdfAnnotationSession {
   }
 
   // --------------------------------------------------------------------------
-  // Pointer Interaction on Overlay (Draw, Erase, Click-Stamp, Click-Text)
+  // Pointer Interaction on Overlay (Strict pointerId tracking)
   // --------------------------------------------------------------------------
 
   private handleContainerPointerDown(e: PointerEvent): void {
@@ -776,6 +1070,10 @@ export class PdfAnnotationSession {
     overlayEl: HTMLDivElement
   ): void {
     if (!this.annotationMode || e.button !== 0) return;
+    // Ignore secondary touches so a second finger never interrupts an active stroke
+    if (this.drawingState !== null) return;
+    if (e.pointerType === "touch" && e.isPrimary === false) return;
+
     const target = getEventElement(e.target);
     if (target && (target.closest(".pmcq-stamp") || target.closest(".pmcq-textbox"))) return;
 
@@ -801,8 +1099,10 @@ export class PdfAnnotationSession {
     }
 
     if (this.activeTool === "pen" || this.activeTool === "highlighter") {
+      if (!this.guardWritable()) return;
       e.preventDefault();
       e.stopPropagation();
+      this.flushStyleUndoGroup();
       if (typeof overlayEl.setPointerCapture === "function") {
         try {
           overlayEl.setPointerCapture(e.pointerId);
@@ -810,7 +1110,7 @@ export class PdfAnnotationSession {
           // Ignore when pointer capture is unavailable for synthetic events.
         }
       }
-      this.pushHistory();
+      this.pushPageHistory(pageNum);
       const isHighlighter = this.activeTool === "highlighter";
       const stroke: StrokeItem = {
         id: generateId("sk"),
@@ -826,14 +1126,22 @@ export class PdfAnnotationSession {
       };
       const page = this.getPageData(pageNum, true);
       page.strokes.push(stroke);
-      this.drawingState = { mode: "draw", pageNum, stroke, pointerId: e.pointerId };
-      this.renderInkLayer(pageNum);
+      const activePathEl = this.appendStrokeElement(pageNum, stroke);
+      this.drawingState = {
+        mode: "draw",
+        pageNum,
+        stroke,
+        activePathEl,
+        pointerId: e.pointerId,
+      };
       return;
     }
 
     if (this.activeTool === "eraser") {
+      if (!this.guardWritable()) return;
       e.preventDefault();
       e.stopPropagation();
+      this.flushStyleUndoGroup();
       if (typeof overlayEl.setPointerCapture === "function") {
         try {
           overlayEl.setPointerCapture(e.pointerId);
@@ -851,15 +1159,28 @@ export class PdfAnnotationSession {
     pageNum: string,
     overlayEl: HTMLDivElement
   ): void {
-    if (!this.drawingState || this.drawingState.pageNum !== pageNum) return;
-    const { nx, ny } = this.getNormalizedCoords(e, overlayEl);
+    if (
+      !this.drawingState ||
+      this.drawingState.pageNum !== pageNum ||
+      this.drawingState.pointerId !== e.pointerId
+    ) {
+      return;
+    }
+    const { nx, ny, rect } = this.getNormalizedCoords(e, overlayEl);
 
     if (this.drawingState.mode === "draw") {
       const pts = this.drawingState.stroke.points;
       const prev = pts[pts.length - 1];
       if (!prev || Math.hypot(nx - prev[0], ny - prev[1]) > 0.002) {
         pts.push([nx, ny]);
-        this.renderInkLayer(pageNum);
+        // Fast incremental update: mutate only the active stroke <path> element
+        if (this.drawingState.activePathEl) {
+          const w = rect.width || 800;
+          const h = rect.height || 1000;
+          this.drawingState.activePathEl.setAttribute("d", buildSmoothPath(pts, w, h));
+        } else {
+          this.renderInkLayer(pageNum);
+        }
       }
     } else if (this.drawingState.mode === "erase") {
       this.eraseAtPoint(pageNum, nx, ny);
@@ -871,7 +1192,13 @@ export class PdfAnnotationSession {
     pageNum: string,
     overlayEl: HTMLDivElement
   ): void {
-    if (!this.drawingState || this.drawingState.pageNum !== pageNum) return;
+    if (
+      !this.drawingState ||
+      this.drawingState.pageNum !== pageNum ||
+      this.drawingState.pointerId !== e.pointerId
+    ) {
+      return;
+    }
     if (typeof overlayEl.releasePointerCapture === "function") {
       try {
         overlayEl.releasePointerCapture(e.pointerId);
@@ -888,6 +1215,22 @@ export class PdfAnnotationSession {
     }
   }
 
+  private handleOverlayLostCapture(e: PointerEvent, pageNum: string): void {
+    if (
+      !this.drawingState ||
+      this.drawingState.pageNum !== pageNum ||
+      this.drawingState.pointerId !== e.pointerId
+    ) {
+      return;
+    }
+    const wasDraw = this.drawingState.mode === "draw";
+    const erasedAny = this.drawingState.mode === "erase" && this.drawingState.erasedAny;
+    this.drawingState = null;
+    if (wasDraw || erasedAny) {
+      this.persist();
+    }
+  }
+
   private eraseAtPoint(pageNum: string, nx: number, ny: number): void {
     if (!this.drawingState || this.drawingState.mode !== "erase") return;
     const page = this.getPageData(pageNum, false);
@@ -896,7 +1239,7 @@ export class PdfAnnotationSession {
     const beforeStrokes = page.strokes.length;
     const remainingStrokes = page.strokes.filter((s) => !hitTestStroke(s, nx, ny, 0.018));
     if (remainingStrokes.length !== beforeStrokes) {
-      if (!this.drawingState.erasedAny) this.pushHistory();
+      if (!this.drawingState.erasedAny) this.pushPageHistory(pageNum);
       page.strokes = remainingStrokes;
       changed = true;
     }
@@ -906,7 +1249,7 @@ export class PdfAnnotationSession {
       (st) => Math.hypot(st.x - nx, st.y - ny) > 0.025
     );
     if (remainingStamps.length !== beforeStamps) {
-      if (!this.drawingState.erasedAny && !changed) this.pushHistory();
+      if (!this.drawingState.erasedAny && !changed) this.pushPageHistory(pageNum);
       page.stamps = remainingStamps;
       changed = true;
     }
@@ -918,7 +1261,7 @@ export class PdfAnnotationSession {
   }
 
   // --------------------------------------------------------------------------
-  // Rendering Page Overlays
+  // Rendering Page Overlays (Preserves Active Editing Textbox!)
   // --------------------------------------------------------------------------
 
   renderAllPages(): void {
@@ -936,7 +1279,17 @@ export class PdfAnnotationSession {
     const pageWidth = rect.width || 800;
     const scale = pageWidth / 800;
 
-    overlayEl.querySelectorAll(".pmcq-stamp, .pmcq-textbox").forEach((el) => el.remove());
+    // Remove stamps & non-editing textboxes; preserve any currently focused editing textbox!
+    const preservedBoxes = new Map<string, HTMLDivElement>();
+    overlayEl.querySelectorAll(".pmcq-stamp").forEach((el) => el.remove());
+    overlayEl.querySelectorAll<HTMLDivElement>(".pmcq-textbox").forEach((el) => {
+      const id = el.dataset.pmcqTextId;
+      if (id && el.classList.contains("pmcq-editing")) {
+        preservedBoxes.set(id, el);
+      } else {
+        el.remove();
+      }
+    });
 
     this.renderInkLayer(pageNum);
 
@@ -947,10 +1300,51 @@ export class PdfAnnotationSession {
       overlayEl.appendChild(el);
     }
 
+    const activeTextIds = new Set<string>();
     for (const textObj of page.texts || []) {
-      const el = this.createTextboxElement(pageNum, textObj, scale);
-      overlayEl.appendChild(el);
+      activeTextIds.add(textObj.id);
+      const preserved = preservedBoxes.get(textObj.id);
+      if (preserved) {
+        this.applyTextboxStyles(preserved, textObj, scale);
+        preserved.classList.toggle(
+          "pmcq-selected",
+          Boolean(this.selected && this.selected.kind === "text" && this.selected.id === textObj.id)
+        );
+      } else {
+        const el = this.createTextboxElement(pageNum, textObj, scale);
+        overlayEl.appendChild(el);
+      }
     }
+
+    // Remove preserved box only if its underlying data was deleted (e.g., undo/reload)
+    for (const [id, el] of preservedBoxes.entries()) {
+      if (!activeTextIds.has(id)) {
+        el.remove();
+      }
+    }
+  }
+
+  private appendStrokeElement(pageNum: string, stroke: StrokeItem): SVGPathElement | null {
+    const entry = this.pageOverlays.get(String(pageNum));
+    if (!entry) return null;
+    const { pageEl, svgEl } = entry;
+    const rect = pageEl.getBoundingClientRect();
+    const w = rect.width || 800;
+    const h = rect.height || 1000;
+    const scale = w / 800;
+
+    svgEl.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    const pathEl = this.getDoc().createElementNS(SVG_NS, "path");
+    pathEl.classList.add("pmcq-stroke");
+    if (stroke.tool === "highlighter") {
+      pathEl.classList.add("pmcq-highlighter");
+    }
+    pathEl.setAttribute("d", buildSmoothPath(stroke.points, w, h));
+    pathEl.setAttribute("stroke", stroke.color || "#3b82f6");
+    pathEl.setAttribute("stroke-width", String((stroke.width || 2.5) * scale));
+    pathEl.setAttribute("stroke-opacity", String(stroke.opacity ?? 1));
+    svgEl.appendChild(pathEl);
+    return pathEl;
   }
 
   renderInkLayer(pageNum: string): void {
@@ -966,9 +1360,10 @@ export class PdfAnnotationSession {
     svgEl.replaceChildren();
 
     const page = this.getPageData(pageNum, false);
+    const doc = this.getDoc();
 
     for (const stroke of page.strokes || []) {
-      const pathEl = activeDocument.createElementNS(SVG_NS, "path");
+      const pathEl = doc.createElementNS(SVG_NS, "path");
       pathEl.classList.add("pmcq-stroke");
       if (stroke.tool === "highlighter") {
         pathEl.classList.add("pmcq-highlighter");
@@ -978,6 +1373,15 @@ export class PdfAnnotationSession {
       pathEl.setAttribute("stroke-width", String((stroke.width || 2.5) * scale));
       pathEl.setAttribute("stroke-opacity", String(stroke.opacity ?? 1));
       svgEl.appendChild(pathEl);
+
+      if (
+        this.drawingState &&
+        this.drawingState.mode === "draw" &&
+        this.drawingState.pageNum === pageNum &&
+        this.drawingState.stroke.id === stroke.id
+      ) {
+        this.drawingState.activePathEl = pathEl;
+      }
     }
   }
 
@@ -987,7 +1391,7 @@ export class PdfAnnotationSession {
     scale: number,
     justPlaced = false
   ): HTMLDivElement {
-    const el = activeDocument.createElement("div");
+    const el = this.getDoc().createElement("div");
     el.className = "pmcq-stamp";
     if (justPlaced) el.classList.add("pmcq-just-placed");
     if (this.selected && this.selected.kind === "stamp" && this.selected.id === stamp.id) {
@@ -1016,7 +1420,9 @@ export class PdfAnnotationSession {
       if (!this.annotationMode) return;
       e.stopPropagation();
       if (this.activeTool === "eraser") {
-        this.pushHistory();
+        if (!this.guardWritable()) return;
+        this.flushStyleUndoGroup();
+        this.pushPageHistory(pageNum);
         const page = this.getPageData(pageNum, false);
         page.stamps = page.stamps.filter((s) => s.id !== stamp.id);
         this.renderPage(pageNum);
@@ -1025,7 +1431,7 @@ export class PdfAnnotationSession {
       }
 
       this.selectItem("stamp", pageNum, stamp.id);
-      this.startDragItem(e, pageNum, stamp, el);
+      this.startDragItem(e, pageNum, stamp, el, "stamp");
     });
 
     return el;
@@ -1036,7 +1442,7 @@ export class PdfAnnotationSession {
     textObj: TextItem,
     scale: number
   ): HTMLDivElement {
-    const doc = activeDocument;
+    const doc = this.getDoc();
     const box = doc.createElement("div");
     box.className = "pmcq-textbox";
     box.dataset.pmcqTextId = textObj.id;
@@ -1054,7 +1460,7 @@ export class PdfAnnotationSession {
       if (!this.annotationMode) return;
       e.stopPropagation();
       this.selectItem("text", pageNum, textObj.id, textObj);
-      this.startDragItem(e, pageNum, textObj, box);
+      this.startDragItem(e, pageNum, textObj, box, "text");
     });
     box.appendChild(handle);
 
@@ -1081,7 +1487,9 @@ export class PdfAnnotationSession {
       e.stopPropagation();
 
       if (this.activeTool === "eraser") {
-        this.pushHistory();
+        if (!this.guardWritable()) return;
+        this.flushStyleUndoGroup();
+        this.pushPageHistory(pageNum);
         const page = this.getPageData(pageNum, false);
         page.texts = page.texts.filter((t) => t.id !== textObj.id);
         this.clearSelection();
@@ -1095,17 +1503,18 @@ export class PdfAnnotationSession {
       }
 
       this.selectItem("text", pageNum, textObj.id, textObj);
-      this.startDragItem(e, pageNum, textObj, box);
+      this.startDragItem(e, pageNum, textObj, box, "text");
     });
 
     box.addEventListener("dblclick", (e) => {
       if (!this.annotationMode) return;
       e.stopPropagation();
       this.selectItem("text", pageNum, textObj.id, textObj);
-      this.enterTextEditMode(box);
+      this.enterTextEditMode(box, pageNum, textObj);
     });
 
     content.addEventListener("input", () => {
+      if (!this.guardWritable()) return;
       textObj.text = content.innerText;
       this.persist();
     });
@@ -1127,6 +1536,19 @@ export class PdfAnnotationSession {
       const escaped = content.dataset.pmcqEscape === "1";
       delete content.dataset.pmcqEscape;
 
+      const hadEditSnapshot =
+        this.editingTextPage === String(pageNum) &&
+        this.editingTextId === textObj.id &&
+        this.editingBeforePage !== null;
+      const beforeSnapshot = hadEditSnapshot ? this.editingBeforePage : null;
+      const beforeText =
+        beforeSnapshot?.texts.find((t) => t.id === textObj.id)?.text ?? null;
+      if (hadEditSnapshot) {
+        this.editingTextPage = null;
+        this.editingTextId = null;
+        this.editingBeforePage = null;
+      }
+
       // Keep empty textbox alive only if user clicked into the Text Style Inspector (not Escape)
       const related = getEventElement(e.relatedTarget);
       const movedToInspector =
@@ -1144,6 +1566,11 @@ export class PdfAnnotationSession {
       }
 
       textObj.text = rawText;
+      // Commit ONE grouped undo entry for the whole text-editing session when text changed
+      if (hadEditSnapshot && beforeText !== null && beforeText !== rawText) {
+        this.pushPageHistory(pageNum, beforeSnapshot);
+      }
+
       if (escaped && this.selected && this.selected.kind === "text" && this.selected.id === textObj.id) {
         this.clearSelection();
       }
@@ -1190,18 +1617,27 @@ export class PdfAnnotationSession {
     }
   }
 
-  private enterTextEditMode(boxEl: HTMLDivElement): void {
+  private enterTextEditMode(boxEl: HTMLDivElement, pageNum: string, textObj: TextItem): void {
     const content = boxEl.querySelector<HTMLDivElement>(".pmcq-textbox-content");
     if (!content) return;
+    this.flushStyleUndoGroup();
+    if (this.editingTextId !== textObj.id) {
+      this.editingTextPage = String(pageNum);
+      this.editingTextId = textObj.id;
+      this.editingBeforePage = clonePage(this.getPageData(pageNum, false));
+    }
+
     boxEl.classList.add("pmcq-editing");
     content.contentEditable = "true";
     content.focus();
 
     try {
-      const range = activeDocument.createRange();
+      const doc = this.getDoc();
+      const win = this.getWin();
+      const range = doc.createRange();
       range.selectNodeContents(content);
       range.collapse(false);
-      const sel = window.getSelection();
+      const sel = win.getSelection();
       if (sel) {
         sel.removeAllRanges();
         sel.addRange(range);
@@ -1212,7 +1648,7 @@ export class PdfAnnotationSession {
   }
 
   // --------------------------------------------------------------------------
-  // Selection, Dragging, Resizing, and Auto-Remembered Text Style
+  // Selection, Dragging, Resizing, and Grouped Auto-Remembered Text Style
   // --------------------------------------------------------------------------
 
   selectItem(
@@ -1244,6 +1680,7 @@ export class PdfAnnotationSession {
   }
 
   clearSelection(): void {
+    this.flushStyleUndoGroup();
     this.selected = null;
     this.containerEl.querySelectorAll(".pmcq-selected").forEach((el) => {
       el.classList.remove("pmcq-selected");
@@ -1252,10 +1689,11 @@ export class PdfAnnotationSession {
   }
 
   deleteSelected(): void {
-    if (!this.selected) return;
+    if (!this.selected || !this.guardWritable()) return;
+    this.flushStyleUndoGroup();
     const { kind, pageNum, id } = this.selected;
     const page = this.getPageData(pageNum, false);
-    this.pushHistory();
+    this.pushPageHistory(pageNum);
     if (kind === "stamp") {
       page.stamps = page.stamps.filter((s) => s.id !== id);
     } else {
@@ -1268,13 +1706,28 @@ export class PdfAnnotationSession {
 
   handleSelectedTextStyleChange(patch: Partial<TextStyle>): void {
     if (!this.selected || this.selected.kind !== "text") return;
+    if (!this.guardWritable()) return;
     const { pageNum, id } = this.selected;
     const page = this.getPageData(pageNum, false);
     const textObj = page.texts.find((t) => t.id === id);
     if (!textObj) return;
-    Object.assign(textObj, patch);
 
-    // Auto-remember every formatting change for all future textboxes
+    // Group rapid consecutive formatting changes (e.g., sliders) into one undo entry
+    if (this.styleGroupPage !== pageNum || this.styleGroupTextId !== id) {
+      this.flushStyleUndoGroup();
+      this.styleGroupPage = pageNum;
+      this.styleGroupTextId = id;
+      this.styleGroupBeforePage = clonePage(page);
+    }
+    const win = this.getWin();
+    if (this.styleGroupTimer !== null) {
+      win.clearTimeout(this.styleGroupTimer);
+    }
+    this.styleGroupTimer = win.setTimeout(() => {
+      this.flushStyleUndoGroup();
+    }, STYLE_UNDO_GROUP_MS);
+
+    Object.assign(textObj, patch);
     void this.saveTextStyleAsDefault(textObj, false);
 
     const entry = this.pageOverlays.get(String(pageNum));
@@ -1297,40 +1750,65 @@ export class PdfAnnotationSession {
   private startDragItem(
     e: PointerEvent,
     pageNum: string,
-    item: { x: number; y: number },
-    el: HTMLDivElement
+    item: { x: number; y: number; width?: number },
+    el: HTMLDivElement,
+    kind: "stamp" | "text"
   ): void {
+    if (e.button !== 0 || !this.guardWritable()) return;
+    if (e.pointerType === "touch" && e.isPrimary === false) return;
+    this.cancelActiveGesture();
+
     const entry = this.pageOverlays.get(String(pageNum));
     if (!entry) return;
     const rect = entry.pageEl.getBoundingClientRect();
+    const pointerId = e.pointerId;
     const startX = e.clientX;
     const startY = e.clientY;
     const origX = item.x;
     const origY = item.y;
+    const beforeSnapshot = clonePage(this.getPageData(pageNum, false));
     let moved = false;
+    const win = this.getWin();
 
     const onMove = (ev: PointerEvent): void => {
+      if (ev.pointerId !== pointerId) return;
       const dx = ev.clientX - startX;
       const dy = ev.clientY - startY;
       if (!moved && Math.hypot(dx, dy) > 3) {
         moved = true;
-        this.pushHistory();
       }
       if (!moved) return;
-      item.x = Math.max(0.01, Math.min(0.98, origX + dx / (rect.width || 1)));
-      item.y = Math.max(0.01, Math.min(0.98, origY + dy / (rect.height || 1)));
+      const maxX = kind === "text" ? Math.max(0.01, 0.99 - (item.width ?? 0.28)) : 0.99;
+      const maxY = kind === "text" ? 0.95 : 0.99;
+      item.x = Math.max(0.01, Math.min(maxX, origX + dx / (rect.width || 1)));
+      item.y = Math.max(0.01, Math.min(maxY, origY + dy / (rect.height || 1)));
       el.style.left = `${item.x * 100}%`;
       el.style.top = `${item.y * 100}%`;
     };
 
-    const onUp = (): void => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      if (moved) this.persist();
+    const cleanup = (): void => {
+      win.removeEventListener("pointermove", onMove);
+      win.removeEventListener("pointerup", onUp);
+      win.removeEventListener("pointercancel", onUp);
+      if (this.cleanupActiveGesture === cleanup) {
+        this.cleanupActiveGesture = null;
+      }
     };
 
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    const onUp = (ev: PointerEvent): void => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+      if (moved) {
+        this.flushStyleUndoGroup();
+        this.pushPageHistory(pageNum, beforeSnapshot);
+        this.persist();
+      }
+    };
+
+    this.cleanupActiveGesture = cleanup;
+    win.addEventListener("pointermove", onMove);
+    win.addEventListener("pointerup", onUp);
+    win.addEventListener("pointercancel", onUp);
   }
 
   private startResizeTextbox(
@@ -1339,35 +1817,56 @@ export class PdfAnnotationSession {
     textObj: TextItem,
     box: HTMLDivElement
   ): void {
+    if (e.button !== 0 || !this.guardWritable()) return;
+    if (e.pointerType === "touch" && e.isPrimary === false) return;
+    this.cancelActiveGesture();
+
     const entry = this.pageOverlays.get(String(pageNum));
     if (!entry) return;
     const rect = entry.pageEl.getBoundingClientRect();
+    const pointerId = e.pointerId;
     const startX = e.clientX;
     const origWidth = textObj.width || 0.28;
+    const beforeSnapshot = clonePage(this.getPageData(pageNum, false));
     let resized = false;
+    const win = this.getWin();
 
     const onMove = (ev: PointerEvent): void => {
+      if (ev.pointerId !== pointerId) return;
       const dx = ev.clientX - startX;
       if (!resized && Math.abs(dx) > 2) {
         resized = true;
-        this.pushHistory();
       }
       if (!resized) return;
-      textObj.width = Math.max(0.1, Math.min(0.95 - textObj.x, origWidth + dx / (rect.width || 1)));
+      const maxWidth = Math.max(0.1, 0.99 - textObj.x);
+      textObj.width = Math.max(0.1, Math.min(maxWidth, origWidth + dx / (rect.width || 1)));
       box.style.width = `${textObj.width * 100}%`;
     };
 
-    const onUp = (): void => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+    const cleanup = (): void => {
+      win.removeEventListener("pointermove", onMove);
+      win.removeEventListener("pointerup", onUp);
+      win.removeEventListener("pointercancel", onUp);
+      if (this.cleanupActiveGesture === cleanup) {
+        this.cleanupActiveGesture = null;
+      }
+    };
+
+    const onUp = (ev: PointerEvent): void => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
       if (resized) {
+        this.flushStyleUndoGroup();
+        this.pushPageHistory(pageNum, beforeSnapshot);
         void this.saveTextStyleAsDefault({ width: textObj.width }, false);
         this.persist();
       }
     };
 
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    this.cleanupActiveGesture = cleanup;
+    win.addEventListener("pointermove", onMove);
+    win.addEventListener("pointerup", onUp);
+    win.addEventListener("pointercancel", onUp);
   }
 
   // --------------------------------------------------------------------------
@@ -1423,6 +1922,7 @@ export class PdfAnnotationSession {
 
   private updateCollapsedPillVisuals(): void {
     if (!this.toolbarEl || !this.toolbarCollapsed) return;
+    const doc = this.getDoc();
     const vis = this.getCollapsedModeVisuals();
     this.toolbarEl.style.backgroundColor = vis.bg;
     this.toolbarEl.style.boxShadow = this.annotationMode
@@ -1435,16 +1935,16 @@ export class PdfAnnotationSession {
     inner.replaceChildren();
 
     if (vis.shape) {
-      const iconWrap = activeDocument.createElement("span");
+      const iconWrap = doc.createElement("span");
       iconWrap.className = "pmcq-icon-wrap-18";
       renderShapeInto(iconWrap, vis.shape, { color: "#ffffff", pixelSize: 18 });
       inner.appendChild(iconWrap);
     } else if (vis.iconName) {
-      inner.appendChild(createToolIconSvg(vis.iconName));
+      inner.appendChild(createToolIconSvg(vis.iconName, doc));
     }
 
     if (vis.badge) {
-      const badge = activeDocument.createElement("span");
+      const badge = doc.createElement("span");
       badge.className = "pmcq-collapsed-badge";
       badge.textContent = vis.badge;
       inner.appendChild(badge);
@@ -1452,7 +1952,8 @@ export class PdfAnnotationSession {
   }
 
   buildToolbar(animate = false): void {
-    const doc = activeDocument;
+    const doc = this.getDoc();
+    const win = this.getWin();
     if (this.toolbarEl && this.toolbarEl.parentElement) {
       this.toolbarEl.parentElement.removeChild(this.toolbarEl);
     }
@@ -1462,7 +1963,6 @@ export class PdfAnnotationSession {
     bar.addEventListener("pointerdown", (e) => e.stopPropagation());
     this.toolbarEl = bar;
 
-    // ---- Collapsed Single Rounded Icon Mode ----
     if (this.toolbarCollapsed) {
       bar.classList.add("pmcq-collapsed");
       const targetPos = this.collapsedPos ?? this.toolbarPos;
@@ -1492,7 +1992,6 @@ export class PdfAnnotationSession {
       bar.style.top = `${expandPos.top}px`;
     }
 
-    // ---- Expanded Compact Icon-Only Toolbar ----
     const grip = doc.createElement("span");
     grip.className = "pmcq-toolbar-drag";
     grip.textContent = "⋮⋮";
@@ -1504,14 +2003,14 @@ export class PdfAnnotationSession {
     collapseBtn.className = "pmcq-btn";
     collapseBtn.dataset.pmcqRole = "collapse";
     collapseBtn.title = "Collapse toolbar to floating icon";
-    collapseBtn.appendChild(createToolIconSvg("collapse"));
+    collapseBtn.appendChild(createToolIconSvg("collapse", doc));
     collapseBtn.onclick = () => this.toggleToolbarCollapsed();
     bar.appendChild(collapseBtn);
 
     const toggleBtn = doc.createElement("button");
     toggleBtn.className = "pmcq-btn pmcq-toggle-btn";
     toggleBtn.dataset.pmcqRole = "toggle";
-    toggleBtn.appendChild(createToolIconSvg("power"));
+    toggleBtn.appendChild(createToolIconSvg("power", doc));
     toggleBtn.onclick = () => this.toggleAnnotationMode();
     bar.appendChild(toggleBtn);
 
@@ -1531,7 +2030,7 @@ export class PdfAnnotationSession {
       btn.className = "pmcq-btn";
       btn.dataset.pmcqTool = t.id;
       btn.title = `${t.label}${t.key ? ` (${t.key.toUpperCase()})` : ""}`;
-      btn.appendChild(createToolIconSvg(t.iconName));
+      btn.appendChild(createToolIconSvg(t.iconName, doc));
       if (t.key) {
         const badge = doc.createElement("span");
         badge.className = "pmcq-key-badge";
@@ -1603,21 +2102,21 @@ export class PdfAnnotationSession {
 
     const undoBtn = doc.createElement("button");
     undoBtn.className = "pmcq-btn";
-    undoBtn.appendChild(createToolIconSvg("undo"));
+    undoBtn.appendChild(createToolIconSvg("undo", doc));
     undoBtn.title = "Undo (Ctrl+Z)";
     undoBtn.onclick = () => this.undo();
     bar.appendChild(undoBtn);
 
     const redoBtn = doc.createElement("button");
     redoBtn.className = "pmcq-btn";
-    redoBtn.appendChild(createToolIconSvg("redo"));
+    redoBtn.appendChild(createToolIconSvg("redo", doc));
     redoBtn.title = "Redo (Ctrl+Y)";
     redoBtn.onclick = () => this.redo();
     bar.appendChild(redoBtn);
 
     const exportBtn = doc.createElement("button");
     exportBtn.className = "pmcq-btn";
-    exportBtn.appendChild(createToolIconSvg("exportMd"));
+    exportBtn.appendChild(createToolIconSvg("exportMd", doc));
     exportBtn.title = "Export mistake notes to Markdown";
     exportBtn.onclick = () => {
       void this.exportMistakeNotes();
@@ -1633,8 +2132,15 @@ export class PdfAnnotationSession {
 
     this.saveDotEl = doc.createElement("span");
     this.saveDotEl.className = "pmcq-save-dot";
-    this.saveDotEl.title = "Saved ✓";
+    this.saveDotEl.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.handleSaveDotClick();
+    });
     bar.appendChild(this.saveDotEl);
+    this.updateSaveIndicator(
+      this.plugin.storage.getStatus(this.pdfPath),
+      this.plugin.storage.getLastError(this.pdfPath)
+    );
 
     this.containerEl.appendChild(bar);
     this.refreshToolbarState();
@@ -1643,8 +2149,8 @@ export class PdfAnnotationSession {
       this.applyToolbarAnimationOrigin(bar);
       bar.classList.add("pmcq-anim-expand");
     }
-    if (typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(() => this.clampToolbarToContainer());
+    if (typeof win.requestAnimationFrame === "function") {
+      win.requestAnimationFrame(() => this.clampToolbarToContainer());
     }
   }
 
@@ -1693,7 +2199,7 @@ export class PdfAnnotationSession {
   }
 
   private createSep(): HTMLSpanElement {
-    const sep = activeDocument.createElement("span");
+    const sep = this.getDoc().createElement("span");
     sep.className = "pmcq-toolbar-sep";
     return sep;
   }
@@ -1743,18 +2249,24 @@ export class PdfAnnotationSession {
 
   private makeToolbarDraggable(bar: HTMLDivElement, grip: HTMLSpanElement): void {
     grip.addEventListener("pointerdown", (e: PointerEvent) => {
+      if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
+      this.cancelActiveGesture();
+
       const parentRect = this.containerEl.getBoundingClientRect();
       const barRect = bar.getBoundingClientRect();
+      const pointerId = e.pointerId;
       const offsetX = e.clientX - barRect.left;
       const offsetY = e.clientY - barRect.top;
+      const win = this.getWin();
 
       bar.classList.add("pmcq-dragged");
       bar.style.left = `${barRect.left - parentRect.left}px`;
       bar.style.top = `${barRect.top - parentRect.top}px`;
 
       const onMove = (ev: PointerEvent): void => {
+        if (ev.pointerId !== pointerId) return;
         const left = Math.max(
           8,
           Math.min(parentRect.width - barRect.width - 8, ev.clientX - parentRect.left - offsetX)
@@ -1768,12 +2280,22 @@ export class PdfAnnotationSession {
         this.toolbarPos = { left, top };
         this.collapsedPos = null;
       };
-      const onUp = (): void => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
+      const cleanup = (): void => {
+        win.removeEventListener("pointermove", onMove);
+        win.removeEventListener("pointerup", onUp);
+        win.removeEventListener("pointercancel", onUp);
+        if (this.cleanupActiveGesture === cleanup) {
+          this.cleanupActiveGesture = null;
+        }
       };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      const onUp = (ev: PointerEvent): void => {
+        if (ev.pointerId !== pointerId) return;
+        cleanup();
+      };
+      this.cleanupActiveGesture = cleanup;
+      win.addEventListener("pointermove", onMove);
+      win.addEventListener("pointerup", onUp);
+      win.addEventListener("pointercancel", onUp);
     });
   }
 
@@ -1782,15 +2304,20 @@ export class PdfAnnotationSession {
       if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
+      this.cancelActiveGesture();
+
       const parentRect = this.containerEl.getBoundingClientRect();
       const barRect = bar.getBoundingClientRect();
+      const pointerId = e.pointerId;
       const startX = e.clientX;
       const startY = e.clientY;
       const offsetX = e.clientX - barRect.left;
       const offsetY = e.clientY - barRect.top;
       let dragged = false;
+      const win = this.getWin();
 
       const onMove = (ev: PointerEvent): void => {
+        if (ev.pointerId !== pointerId) return;
         if (!dragged && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 4) {
           dragged = true;
           bar.classList.add("pmcq-dragged");
@@ -1803,35 +2330,84 @@ export class PdfAnnotationSession {
         this.collapsedPos = { left, top };
       };
 
-      const onUp = (): void => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        if (!dragged) {
+      const cleanup = (): void => {
+        win.removeEventListener("pointermove", onMove);
+        win.removeEventListener("pointerup", onUp);
+        win.removeEventListener("pointercancel", onUp);
+        if (this.cleanupActiveGesture === cleanup) {
+          this.cleanupActiveGesture = null;
+        }
+      };
+
+      const onUp = (ev: PointerEvent): void => {
+        if (ev.pointerId !== pointerId) return;
+        cleanup();
+        if (!dragged && ev.type === "pointerup") {
           this.toggleToolbarCollapsed();
         }
       };
 
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      this.cleanupActiveGesture = cleanup;
+      win.addEventListener("pointermove", onMove);
+      win.addEventListener("pointerup", onUp);
+      win.addEventListener("pointercancel", onUp);
     });
   }
 
-  async exportMistakeNotes(): Promise<void> {
+  /**
+   * Non-destructive Markdown review export using managed markers.
+   * Preserves handwritten notes in existing files or prompts before modifying unmarked files.
+   */
+  async exportMistakeNotes(conflictChoiceOverride?: ExportConflictChoice): Promise<void> {
     if (!this.doc) return;
-    const md = this.plugin.storage.buildMistakeNotesMarkdown(
+    const body = this.plugin.storage.buildMistakeNotesMarkdown(
       this.pdfPath,
       this.doc,
       this.plugin.pluginSettings.shapes
     );
     const baseName = this.pdfPath.replace(/\.pdf$/i, "");
     const targetPath = normalizePath(`${baseName} - MCQ Review Notes.md`);
+
     try {
       const existing = this.plugin.app.vault.getAbstractFileByPath(targetPath);
       if (existing instanceof TFile) {
-        await this.plugin.app.vault.modify(existing, md);
-      } else {
-        await this.plugin.app.vault.create(targetPath, md);
+        const existingContent = await this.plugin.app.vault.read(existing);
+        if (hasExportMarkers(existingContent)) {
+          const updated = replaceMarkedExportSection(existingContent, body);
+          await this.plugin.app.vault.modify(existing, updated);
+          new Notice(`Updated MCQ review notes in: ${targetPath}`);
+          return;
+        }
+
+        const choice =
+          conflictChoiceOverride ??
+          (await new Promise<ExportConflictChoice>((resolve) => {
+            new ExportConflictModal(this.plugin.app, targetPath, resolve).open();
+          }));
+
+        if (choice === "cancel") return;
+        if (choice === "append") {
+          const updated = replaceMarkedExportSection(existingContent, body);
+          await this.plugin.app.vault.modify(existing, updated);
+          new Notice(`Appended MCQ review section to: ${targetPath}`);
+          return;
+        }
+        if (choice === "new-copy") {
+          const copyPath = this.plugin.storage.getNextAvailableExportPath(targetPath);
+          const content = replaceMarkedExportSection("", body);
+          await this.plugin.app.vault.create(copyPath, content);
+          new Notice(`Exported MCQ review notes to: ${copyPath}`);
+          return;
+        }
+        // choice === "replace" (explicitly confirmed by user)
+        const content = replaceMarkedExportSection("", body);
+        await this.plugin.app.vault.modify(existing, content);
+        new Notice(`Replaced MCQ review notes in: ${targetPath}`);
+        return;
       }
+
+      const content = replaceMarkedExportSection("", body);
+      await this.plugin.app.vault.create(targetPath, content);
       new Notice(`Exported MCQ review notes to: ${targetPath}`);
     } catch (err) {
       console.error("[PDF MCQ Annotator] Export failed:", err);

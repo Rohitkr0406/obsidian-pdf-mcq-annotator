@@ -11,6 +11,7 @@ import {
   normalizeKeyCombo,
 } from "./constants";
 import { renderShapeInto } from "./renderer";
+import { validateStorageFolder } from "./storage";
 import type PDFMcqAnnotatorPlugin from "./main";
 import type {
   HotkeyField,
@@ -438,18 +439,53 @@ export class PdfMcqSettingTab extends PluginSettingTab {
     // --- Section 1: Storage & behavior ---
     new Setting(containerEl).setName("Storage & behavior").setHeading();
 
+    let draftFolder = this.plugin.pluginSettings.storageFolder;
     new Setting(containerEl)
       .setName("JSON sidecar folder")
       .setDesc(
-        "Vault folder where per-PDF JSON annotation files are stored (similar to Handwriting Natively)."
+        "Vault folder where per-PDF JSON annotation files are stored. Click apply & migrate to safely move existing sidecars."
       )
       .addText((text) =>
         text
           .setPlaceholder(".pdf-mcq-annotations")
-          .setValue(this.plugin.pluginSettings.storageFolder)
-          .onChange(async (val) => {
-            this.plugin.pluginSettings.storageFolder = val.trim() || ".pdf-mcq-annotations";
-            await this.plugin.saveSettings();
+          .setValue(draftFolder)
+          .onChange((val) => {
+            draftFolder = val;
+          })
+      )
+      .addButton((btn) =>
+        btn
+          .setButtonText("Apply & migrate")
+          .setCta()
+          .onClick(async () => {
+            const check = validateStorageFolder(draftFolder, this.app.vault.configDir);
+            if (!check.ok) {
+              new Notice(`Invalid sidecar folder: ${check.error ?? "unknown error"}`);
+              return;
+            }
+            if (check.normalized === this.plugin.storage.getStorageFolder()) {
+              new Notice("Sidecar folder is unchanged.");
+              return;
+            }
+            btn.setDisabled(true);
+            try {
+              const result = await this.plugin.storage.migrateStorageFolder(check.normalized);
+              if (!result.ok) {
+                new Notice(result.error ?? "Folder migration failed. No changes were applied.");
+                return;
+              }
+              this.plugin.pluginSettings.storageFolder = result.toFolder;
+              await this.plugin.saveSettings();
+              this.plugin.refreshAllSessions();
+              this.display();
+              new Notice(
+                result.moved > 0
+                  ? `Migrated ${result.moved} annotation file(s) to "${result.toFolder}".`
+                  : `Sidecar folder updated to "${result.toFolder}".`
+              );
+            } finally {
+              btn.setDisabled(false);
+            }
           })
       );
 

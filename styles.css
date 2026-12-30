@@ -433,8 +433,27 @@
   flex-shrink: 0;
 }
 
-.pmcq-save-dot.pmcq-saving {
+.pmcq-save-dot.pmcq-saving,
+.pmcq-save-dot.pmcq-dirty {
   background: #f59e0b;
+}
+
+.pmcq-save-dot.pmcq-error {
+  background: #ef4444;
+  cursor: pointer;
+}
+
+.pmcq-save-dot.pmcq-conflict {
+  background: #a855f7;
+  cursor: pointer;
+  box-shadow: 0 0 0 2px rgba(168, 85, 247, 0.35);
+}
+
+.pmcq-save-dot.pmcq-corrupt {
+  background: transparent;
+  border: 2px solid #ef4444;
+  box-sizing: border-box;
+  cursor: pointer;
 }
 
 /* ============================================================================
