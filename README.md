@@ -87,29 +87,10 @@ npm run lint      # ESLint with eslint-plugin-obsidianmd
 npm run build     # Production bundle -> main.js
 ```
 
-### Project Structure
-
-```text
-├── src/
-│   ├── types.ts          # Shared TypeScript interfaces
-│   ├── constants.ts      # Defaults, palettes, keybinding helpers
-│   ├── renderer.ts       # Safe SVG/symbol rendering & smooth stroke math
-│   ├── storage.ts        # JSON sidecar backend & Markdown exporter
-│   ├── textInspector.ts  # Excalidraw-style floating textbox inspector
-│   ├── pdfSession.ts     # Overlay mounting, toolbar, ink & stamp interactions
-│   ├── settings.ts       # Plugin settings tab & shape/icon modals
-│   └── main.ts           # Plugin lifecycle, commands & workspace sync
-├── .github/workflows/
-│   └── release.yml       # Attested release build workflow
-├── esbuild.config.mjs    # Reproducible CommonJS build config
-├── tsconfig.json         # Strict TypeScript compiler config
-├── manifest.json         # Obsidian plugin manifest
-├── versions.json         # Obsidian compatibility map
-├── styles.css            # Plugin stylesheet
-├── CONTRIBUTING.md       # Contribution guidelines
-└── LICENSE               # MIT License
-```
-
 ## License
 
 MIT License — Copyright (c) 2026 Rohit Kumar. See [LICENSE](LICENSE).
+
+## Support
+
+If you find this plugin useful for your study workflow, consider starring the repository on [GitHub](https://github.com/Rohitkr0406/obsidian-pdf-mcq-annotator) — it helps others discover it!
